@@ -1,5 +1,5 @@
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 
 use http_body_util::BodyExt;
@@ -10,6 +10,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{CertificateParams, DnType, DnValue, IsCa, Issuer, KeyPair, SanType};
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -24,6 +25,36 @@ use crate::proxy_http::{
 use crate::respond::{self, Channel, Decision};
 
 static NATIVE_ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
+static TLS_PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+/// A server config on the crypto provider every TLS config in the agent is built with.
+///
+/// # Errors
+///
+/// Returns the rustls error if the provider cannot serve the default TLS versions or rejects the key.
+pub fn tls_server_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, rustls::Error> {
+    ServerConfig::builder_with_provider(Arc::clone(&TLS_PROVIDER))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+}
+
+/// A client config trusting `roots`, on the crypto provider every TLS config in the agent is built with.
+///
+/// # Panics
+///
+/// Panics if the agent's crypto provider cannot serve the default TLS versions.
+pub fn tls_client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(Arc::clone(&TLS_PROVIDER))
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
 
 /// Extra upstream connections one intercepted client connection may open,
 /// beyond the first, while every open one is busy with an earlier response.
@@ -659,10 +690,8 @@ fn generate_server_config(domain: &str, config: &AgentProxyConfig) -> Result<Ser
     let cert_der = CertificateDer::from(domain_cert.der().to_vec());
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(domain_key.serialize_der()));
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .map_err(|e| format!("server config: {e}"))?;
+    let mut config =
+        tls_server_config(vec![cert_der], key_der).map_err(|e| format!("server config: {e}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -709,9 +738,7 @@ pub fn upstream_tls_config(
         }
     }
 
-    let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut config = tls_client_config(root_store);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config
 }
@@ -851,7 +878,7 @@ mod tests {
         // Another test in this binary may have won the race; either way a
         // provider must be present afterwards.
         assert!(
-            installed || rustls::crypto::CryptoProvider::get_default().is_some(),
+            installed || CryptoProvider::get_default().is_some(),
             "no default crypto provider after install_default"
         );
     }
@@ -886,9 +913,7 @@ mod tests {
         roots
             .add(CertificateDer::from(ca_cert.der().to_vec()))
             .unwrap();
-        let client_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let client_config = tls_client_config(roots);
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
