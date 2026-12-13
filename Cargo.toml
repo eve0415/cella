@@ -155,7 +155,7 @@ http = "=1.6.0"
 http-body-util = "=0.1.5"
 
 # File watching
-notify = "=8.2.2"
+notify = "=9.0.0"
 
 # Process inspection
 nix = { version = "=0.32.0", default-features = false, features = ["signal", "term", "user"] }
