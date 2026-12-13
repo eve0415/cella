@@ -84,7 +84,7 @@ inquire = "=0.9.5"
 miette = { version = "=7.6.0", features = ["fancy"] }
 
 # Docker client
-bollard = "=0.21.1"
+bollard = "=0.22.0"
 
 # Hashing
 sha2 = "=0.11.3"

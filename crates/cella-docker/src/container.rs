@@ -268,7 +268,7 @@ impl DockerClient {
             ..Default::default()
         };
         match self.inner().stop_container(id, Some(options)).await {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
             }) => Err(CellaDockerError::ContainerNotFound {

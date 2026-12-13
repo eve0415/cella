@@ -7,8 +7,8 @@
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, VolumeCreateRequest};
 use bollard::query_parameters::{
-    CreateContainerOptions as BollardCreateOpts, CreateImageOptions, RemoveContainerOptions,
-    StartContainerOptions, WaitContainerOptions,
+    CreateContainerOptions as BollardCreateOpts, CreateImageOptions, InspectImageOptions,
+    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
 use futures_util::StreamExt;
 #[cfg(any(not(debug_assertions), test))]
@@ -359,7 +359,11 @@ async fn populate_volume(
 /// Pull an image if it's not already available locally.
 async fn ensure_image_pulled(docker: &Docker, image: &str) -> Result<(), CellaDockerError> {
     // Check if image exists locally
-    if docker.inspect_image(image).await.is_ok() {
+    if docker
+        .inspect_image(image, None::<InspectImageOptions>)
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
 
