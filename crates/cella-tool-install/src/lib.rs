@@ -461,11 +461,28 @@ async fn probe_native_tool_version(
     binary: &str,
     probed_env: Option<&ProbedEnv>,
 ) -> Result<ExecResult, BackendError> {
+    probe_as_remote_user(
+        client,
+        container_id,
+        remote_user,
+        &format!("{binary} --version"),
+        probed_env,
+    )
+    .await
+}
+
+async fn probe_as_remote_user(
+    client: &dyn ContainerBackend,
+    container_id: &str,
+    remote_user: &str,
+    command: &str,
+    probed_env: Option<&ProbedEnv>,
+) -> Result<ExecResult, BackendError> {
     client
         .exec_command(
             container_id,
             &ExecOptions {
-                cmd: tool_shell_cmd(probed_env, &format!("{binary} --version")),
+                cmd: tool_shell_cmd(probed_env, command),
                 user: Some(remote_user.to_string()),
                 env: tool_exec_env(probed_env),
                 working_dir: None,
@@ -642,7 +659,7 @@ const GEMINI_API_INSTALL_SCRIPT: &str =
 
 /// The release pin without its leading `v`, or `None` unless every byte is allowed in a semver tag.
 fn gemini_api_pin(version: &str) -> Option<&str> {
-    let pin = version.strip_prefix('v').unwrap_or(version);
+    let pin = strip_v(version);
     (!pin.is_empty()
         && pin
             .bytes()
@@ -657,24 +674,32 @@ async fn is_gemini_api_installed(
     version: &str,
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
-    probe_native_tool_version(
+    probe_as_remote_user(
         client,
         container_id,
         remote_user,
-        ToolName::GeminiApi.binary_name(),
+        GEMINI_API_VERSION_PROBE,
         probed_env,
     )
     .await
     .is_ok_and(|result| {
         result.exit_code == 0
             && (version == "latest"
-                || result
-                    .stdout
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    == Some(version.strip_prefix('v').unwrap_or(version)))
+                || gemini_api_reported_version(&result.stdout)
+                    .is_some_and(|reported| strip_v(&reported) == strip_v(version)))
     })
+}
+
+/// `--version` is missing from early releases and follows `GEMINI_OUTPUT_FORMAT`, so ask for JSON explicitly.
+const GEMINI_API_VERSION_PROBE: &str = "gemini-api version --output-format=json";
+
+fn gemini_api_reported_version(stdout: &str) -> Option<String> {
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    report.get("version")?.as_str().map(str::to_string)
+}
+
+fn strip_v(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
 }
 
 async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecResult> {
@@ -4183,10 +4208,10 @@ exit 1
             ),
             (
                 "0.5.1",
-                ok_stdout(0, "gemini-api 0.5.10\n"),
+                ok_stdout(0, GEMINI_API_0_5_10_JSON),
                 "GEMINI_VERSION=v0.5.1 ",
                 None,
-                Some(ok_stdout(0, "gemini-api 0.5.1\n")),
+                Some(ok_stdout(0, GEMINI_API_0_5_1_JSON)),
             ),
             (
                 "0.7.0",
@@ -4195,14 +4220,14 @@ exit 1
                 Some(
                     "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash",
                 ),
-                Some(ok_stdout(0, "gemini-api 0.7.0\n")),
+                Some(ok_stdout(0, GEMINI_API_0_7_0_JSON)),
             ),
             (
                 "v0.7.0",
                 ok_exit(127),
                 "GEMINI_VERSION=v0.7.0 ",
                 None,
-                Some(ok_stdout(0, "gemini-api 0.7.0\n")),
+                Some(ok_stdout(0, GEMINI_API_0_7_0_JSON)),
             ),
         ] {
             let mut responses = vec![Ok(probe), Ok(ok_exit(0))];
@@ -4218,7 +4243,10 @@ exit 1
             assert_eq!(result.exit_code, 0, "{version}");
             let calls = backend.calls();
             assert_eq!(calls.len(), expected_calls, "{version}");
-            assert_eq!(calls[0].cmd, ["sh", "-l", "-c", "gemini-api --version"]);
+            assert_eq!(
+                calls[0].cmd,
+                ["sh", "-l", "-c", "gemini-api version --output-format=json"]
+            );
             assert_eq!(calls[0].user.as_deref(), Some("vscode"));
             let command = format!(
                 "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin {version_env}bash"
@@ -4234,7 +4262,10 @@ exit 1
             assert_eq!(calls[1].user.as_deref(), Some("root"));
             assert_eq!(calls[1].env, None);
             if expected_calls == 3 {
-                assert_eq!(calls[2].cmd, ["sh", "-l", "-c", "gemini-api --version"]);
+                assert_eq!(
+                    calls[2].cmd,
+                    ["sh", "-l", "-c", "gemini-api version --output-format=json"]
+                );
                 assert_eq!(calls[2].user.as_deref(), Some("vscode"));
             }
         }
@@ -4243,9 +4274,9 @@ exit 1
     #[tokio::test]
     async fn install_gemini_api_fails_when_the_pin_is_not_what_resolves_afterwards() {
         let backend = MockBackend::new(vec![
-            Ok(ok_stdout(0, "gemini-api 0.5.0\n")),
+            Ok(ok_stdout(0, GEMINI_API_0_5_0_JSON)),
             Ok(ok_exit(0)),
-            Ok(ok_stdout(0, "gemini-api 0.5.0\n")),
+            Ok(ok_stdout(0, GEMINI_API_0_5_0_JSON)),
         ]);
         let ctx = test_ctx(&backend, None);
 
@@ -4258,16 +4289,44 @@ exit 1
         assert_eq!(backend.calls().len(), 3);
     }
 
+    /// `gemini-api version --output-format=json` as v0.5.0 and v0.7.0 print it.
+    const GEMINI_API_0_5_0_JSON: &str =
+        "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.0\"}\n";
+    const GEMINI_API_0_7_0_JSON: &str =
+        "{\"build_time\":\"2026-12-09T05:40:08Z\",\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n";
+    /// The v0.5.0 output with only the version changed, for near-miss pins.
+    const GEMINI_API_0_5_1_JSON: &str =
+        "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.1\"}\n";
+    const GEMINI_API_0_5_10_JSON: &str = "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.10\"}\n";
+
     #[tokio::test]
-    async fn gemini_api_version_probe_compares_the_first_line_exactly() {
+    async fn gemini_api_version_probe_compares_the_json_version_exactly() {
         for (version, exit_code, stdout, installed) in [
-            ("0.5.1", 0, "gemini-api 0.5.10\n", false),
-            ("v0.7.0", 0, "gemini-api 0.7.0\n", true),
-            ("0.7.0", 0, "gemini-api 0.7.0\nBuilt: 2026-12-09\n", true),
-            ("0.7.0", 0, "gemini-api\nBuilt: 0.7.0\n", false),
-            ("0.7.0", 1, "gemini-api 0.7.0\n", false),
+            ("0.5.1", 0, GEMINI_API_0_5_10_JSON, false),
+            ("0.5.1", 0, GEMINI_API_0_5_1_JSON, true),
+            ("0.7.0", 0, GEMINI_API_0_7_0_JSON, true),
+            ("v0.7.0", 0, GEMINI_API_0_7_0_JSON, true),
+            (
+                "0.7.0",
+                0,
+                "{\"name\":\"gemini-api\",\"version\":\"v0.7.0\"}\n",
+                true,
+            ),
+            (
+                "0.7.0",
+                0,
+                "{\"build_time\":\"2026-12-09T05:40:08Z\",\"name\":\"gemini-api\"}\n",
+                false,
+            ),
+            (
+                "0.7.0",
+                0,
+                "gemini-api 0.7.0\nBuilt: 2026-12-09T05:40:08Z\n",
+                false,
+            ),
+            ("0.7.0", 2, GEMINI_API_0_7_0_JSON, false),
             ("latest", 0, "", true),
-            ("latest", 1, "gemini-api 0.7.0\n", false),
+            ("latest", 1, GEMINI_API_0_7_0_JSON, false),
         ] {
             let backend = MockBackend::new(vec![Ok(ok_stdout(exit_code, stdout))]);
 
@@ -4282,7 +4341,7 @@ exit 1
     #[tokio::test]
     async fn install_gemini_api_skips_when_requested_version_is_installed() {
         for version in ["latest", "0.7.0", "v0.7.0"] {
-            let backend = MockBackend::new(vec![Ok(ok_stdout(0, "gemini-api 0.7.0\n"))]);
+            let backend = MockBackend::new(vec![Ok(ok_stdout(0, GEMINI_API_0_7_0_JSON))]);
             let ctx = test_ctx(&backend, None);
 
             assert!(

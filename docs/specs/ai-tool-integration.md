@@ -96,7 +96,7 @@ Installers with version probes check the installed version before running:
 - **Antigravity CLI** skips installation when `agy --version` exits 0 as the remote user.
 - **Claude Code**: `claude --version` -- if the output contains the pinned version (or any version when `"latest"` / `"stable"` is requested), installation is skipped.
 - **Codex / Gemini**: `<binary> --version` -- same logic as Claude Code.
-- **Gemini API CLI** runs `gemini-api --version` as the remote user. For `"latest"`, any exit 0 skips installation. For a pin, the second whitespace-separated token of the first stdout line must exactly match the pin with its optional leading `v` removed.
+- **Gemini API CLI** runs `gemini-api version --output-format=json` as the remote user. For `"latest"`, any exit 0 skips installation. For a pin, the `version` field of the JSON output must exactly match the pin, after removing an optional leading `v` from both. The probe avoids `--version` because `v0.3.0` rejects that flag and later releases print it as JSON when `GEMINI_OUTPUT_FORMAT=json` is set.
 - **Neovim**: Separate install path (no pre-check against version output; always installs).
 - **tmux**: `which tmux` -- installed if the binary exists on PATH.
 
@@ -429,7 +429,7 @@ For Gemini API CLI, the vendor script resolves the latest GitHub release when `G
 ### Pinned Version Behavior
 
 When a specific version is pinned:
-- Claude Code, Codex, and Gemini CLI use a substring match. Gemini API CLI compares the version token exactly after stripping the pin's optional leading `v`.
+- Claude Code, Codex, and Gemini CLI use a substring match. Gemini API CLI compares the JSON `version` field exactly, after stripping an optional leading `v` from it and from the pin.
 - If the installed version matches, installation is skipped.
 - If the installed version does not match, the installer runs to upgrade or downgrade.
 
