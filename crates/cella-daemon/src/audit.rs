@@ -63,7 +63,7 @@ impl AuditLogger {
     /// Failures are logged via `tracing::error` rather than propagated so that
     /// audit I/O never disrupts request handling.
     pub fn log(&self, entry: &AuditEntry) {
-        let line = match serde_json::to_string(entry) {
+        let mut line = match serde_json::to_string(entry) {
             Ok(json) => json,
             Err(err) => {
                 error!("audit: failed to serialize entry: {err}");
@@ -71,12 +71,14 @@ impl AuditLogger {
             }
         };
 
+        line.push('\n');
+
         let needs_rotation = {
             let Ok(mut guard) = self.file.lock() else {
                 error!("audit: mutex poisoned");
                 return;
             };
-            if let Err(err) = writeln!(guard, "{line}") {
+            if let Err(err) = guard.write_all(line.as_bytes()) {
                 error!("audit: write failed: {err}");
                 return;
             }

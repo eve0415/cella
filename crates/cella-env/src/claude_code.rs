@@ -56,39 +56,61 @@ pub fn host_home() -> Option<PathBuf> {
     host_claude_dir().and_then(|d| d.parent().map(PathBuf::from))
 }
 
-/// Apply an RFC 7386 JSON Merge Patch to `base`.
+/// Apply an RFC 7386 JSON Merge Patch to `target` in place, returning whether
+/// `target` changed.
 ///
-/// A `null` value in `patch` deletes that key from `base`; nested objects merge
-/// recursively; any non-object patch replaces `base` wholesale. Paired with
+/// A `null` value in `patch` deletes that key from `target`; nested objects merge
+/// recursively; any non-object patch replaces `target` wholesale. Paired with
 /// [`diff_merge_patch`], this unions the disjoint `projects` maps of the host
 /// (`/Users/...`) and containers (`/workspaces/...`) while still propagating
 /// deletions — unlike a pure additive merge, which cannot express a removal.
-#[must_use]
-pub fn apply_merge_patch(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json::Value {
+///
+/// Cost is proportional to the patch, not to `target`: untouched keys are never
+/// visited, and only a replaced subtree is compared with its replacement.
+pub fn merge_patch_in_place(target: &mut serde_json::Value, patch: &serde_json::Value) -> bool {
     let serde_json::Value::Object(patch_obj) = patch else {
-        return patch.clone();
+        if target == patch {
+            return false;
+        }
+        target.clone_from(patch);
+        return true;
     };
-    let mut out = match base {
-        serde_json::Value::Object(b) => b.clone(),
-        _ => serde_json::Map::new(),
-    };
+    if let serde_json::Value::Object(map) = target {
+        merge_into(map, patch_obj)
+    } else {
+        let mut map = serde_json::Map::new();
+        merge_into(&mut map, patch_obj);
+        *target = serde_json::Value::Object(map);
+        true
+    }
+}
+
+/// Merge `patch_obj` into `map`, returning whether `map` changed.
+fn merge_into(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    patch_obj: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    let mut changed = false;
     for (key, p) in patch_obj {
         if p.is_null() {
-            out.remove(key);
+            changed |= map.remove(key).is_some();
+        } else if let Some(existing) = map.get_mut(key) {
+            changed |= merge_patch_in_place(existing, p);
         } else {
-            let base_val = out.get(key).cloned().unwrap_or(serde_json::Value::Null);
-            out.insert(key.clone(), apply_merge_patch(&base_val, p));
+            let mut fresh = serde_json::Value::Null;
+            merge_patch_in_place(&mut fresh, p);
+            map.insert(key.clone(), fresh);
+            changed = true;
         }
     }
-    serde_json::Value::Object(out)
+    changed
 }
 
 /// Generate an RFC 7386 JSON Merge Patch that transforms `old` into `new`.
 ///
 /// Keys present in `old` but absent in `new` map to `null` (deletion); added or
 /// changed keys map to their new value; nested objects are diffed recursively.
-/// `apply_merge_patch(old, diff_merge_patch(old, new)) == new` for inputs without
-/// explicit JSON `null` values (the documented RFC 7386 limitation).
+/// Applying `diff_merge_patch(old, new)` to `old` with [`merge_patch_in_place`] yields `new` for inputs without explicit JSON `null` values (the documented RFC 7386 limitation).
 #[must_use]
 pub fn diff_merge_patch(old: &serde_json::Value, new: &serde_json::Value) -> serde_json::Value {
     let (serde_json::Value::Object(old_obj), serde_json::Value::Object(new_obj)) = (old, new)
@@ -491,22 +513,25 @@ mod tests {
 
     use serde_json::json;
 
-    // ── apply_merge_patch / diff_merge_patch (RFC 7386) ──────────────────────
+    fn applied(base: &serde_json::Value, patch: &serde_json::Value) -> serde_json::Value {
+        let mut out = base.clone();
+        merge_patch_in_place(&mut out, patch);
+        out
+    }
+
+    // ── merge_patch_in_place / diff_merge_patch (RFC 7386) ──────────────────
 
     #[test]
     fn apply_null_deletes_key() {
         let base = json!({ "a": 1, "b": 2 });
-        assert_eq!(
-            apply_merge_patch(&base, &json!({ "b": null })),
-            json!({ "a": 1 })
-        );
+        assert_eq!(applied(&base, &json!({ "b": null })), json!({ "a": 1 }));
     }
 
     #[test]
     fn apply_null_nested_delete() {
         let base = json!({ "p": { "x": 1, "y": 2 } });
         assert_eq!(
-            apply_merge_patch(&base, &json!({ "p": { "y": null } })),
+            applied(&base, &json!({ "p": { "y": null } })),
             json!({ "p": { "x": 1 } })
         );
     }
@@ -515,7 +540,7 @@ mod tests {
     fn apply_adds_and_replaces_scalar() {
         let base = json!({ "a": 1 });
         assert_eq!(
-            apply_merge_patch(&base, &json!({ "a": 9, "b": 2 })),
+            applied(&base, &json!({ "a": 9, "b": 2 })),
             json!({ "a": 9, "b": 2 })
         );
     }
@@ -524,24 +549,98 @@ mod tests {
     fn apply_replaces_array_wholesale() {
         // Arrays are values, not merged element-wise.
         let base = json!({ "xs": [1, 2, 3] });
-        assert_eq!(
-            apply_merge_patch(&base, &json!({ "xs": [9] })),
-            json!({ "xs": [9] })
-        );
+        assert_eq!(applied(&base, &json!({ "xs": [9] })), json!({ "xs": [9] }));
     }
 
     #[test]
     fn apply_non_object_patch_replaces() {
-        assert_eq!(apply_merge_patch(&json!({ "a": 1 }), &json!(5)), json!(5));
+        assert_eq!(applied(&json!({ "a": 1 }), &json!(5)), json!(5));
     }
 
     #[test]
     fn apply_object_patch_on_missing_key_strips_nested_nulls() {
         let base = json!({});
         assert_eq!(
-            apply_merge_patch(&base, &json!({ "p": { "x": 1, "gone": null } })),
+            applied(&base, &json!({ "p": { "x": 1, "gone": null } })),
             json!({ "p": { "x": 1 } })
         );
+    }
+
+    #[test]
+    fn in_place_reports_whether_the_target_changed() {
+        let doc = json!({ "a": 1, "p": { "x": 1, "y": { "z": 2 } }, "xs": [1] });
+        // (patch, expected return, expected document afterwards)
+        let cases = [
+            (json!({ "a": 1 }), false, doc.clone()),
+            (json!({}), false, doc.clone()),
+            (
+                json!({ "p": { "x": 1, "y": { "z": 2 } } }),
+                false,
+                doc.clone(),
+            ),
+            (json!({ "xs": [1] }), false, doc.clone()),
+            (json!({ "absent": null }), false, doc.clone()),
+            (json!({ "p": { "absent": null } }), false, doc.clone()),
+            (
+                json!({ "b": 2 }),
+                true,
+                json!({ "a": 1, "b": 2, "p": { "x": 1, "y": { "z": 2 } }, "xs": [1] }),
+            ),
+            (
+                json!({ "a": 9 }),
+                true,
+                json!({ "a": 9, "p": { "x": 1, "y": { "z": 2 } }, "xs": [1] }),
+            ),
+            (
+                json!({ "a": null }),
+                true,
+                json!({ "p": { "x": 1, "y": { "z": 2 } }, "xs": [1] }),
+            ),
+            (
+                json!({ "p": { "y": { "z": 3 } } }),
+                true,
+                json!({ "a": 1, "p": { "x": 1, "y": { "z": 3 } }, "xs": [1] }),
+            ),
+            (
+                json!({ "xs": [1, 2] }),
+                true,
+                json!({ "a": 1, "p": { "x": 1, "y": { "z": 2 } }, "xs": [1, 2] }),
+            ),
+            (
+                json!({ "a": { "n": 1 } }),
+                true,
+                json!({ "a": { "n": 1 }, "p": { "x": 1, "y": { "z": 2 } }, "xs": [1] }),
+            ),
+        ];
+        for (patch, expected_changed, expected_doc) in cases {
+            let mut out = doc.clone();
+            assert_eq!(
+                merge_patch_in_place(&mut out, &patch),
+                expected_changed,
+                "return value for patch {patch}"
+            );
+            assert_eq!(out, expected_doc, "document for patch {patch}");
+        }
+    }
+
+    #[test]
+    fn in_place_non_object_patch_replaces_whole_target() {
+        let mut doc = json!({ "a": 1 });
+        assert!(merge_patch_in_place(&mut doc, &json!(5)));
+        assert_eq!(doc, json!(5));
+        assert!(!merge_patch_in_place(&mut doc, &json!(5)));
+        assert!(merge_patch_in_place(&mut doc, &json!({ "a": 1 })));
+        assert_eq!(doc, json!({ "a": 1 }));
+    }
+
+    #[test]
+    fn in_place_creating_an_object_path_is_a_change_even_when_only_nulls_remain() {
+        let mut doc = json!({});
+        assert!(merge_patch_in_place(
+            &mut doc,
+            &json!({ "p": { "gone": null } })
+        ));
+        assert_eq!(doc, json!({ "p": {} }));
     }
 
     #[test]
@@ -591,11 +690,10 @@ mod tests {
             ),
         ];
         for (old, new) in cases {
-            assert_eq!(
-                apply_merge_patch(&old, &diff_merge_patch(&old, &new)),
-                new,
-                "roundtrip failed for old={old} new={new}"
-            );
+            let mut out = old.clone();
+            let changed = merge_patch_in_place(&mut out, &diff_merge_patch(&old, &new));
+            assert_eq!(out, new, "roundtrip failed for old={old} new={new}");
+            assert_eq!(changed, old != new, "changed flag for old={old} new={new}");
         }
     }
 
@@ -643,7 +741,7 @@ mod tests {
             ]}
         }));
         let patch = diff_merge_patch(&base, &theirs);
-        let merged = apply_merge_patch(&base, &patch);
+        let merged = applied(&base, &patch);
         assert_eq!(merged["plugins"]["p@m"]["user"]["version"], json!("2.0"));
         assert_eq!(
             merged["plugins"]["p@m"]["project:/w/a"]["version"],
@@ -1021,7 +1119,7 @@ mod tests {
                 { "scope": "project", "projectPath": "/w/peer", "version": "2.0" }
             ]}
         }));
-        let merged = apply_merge_patch(&canonical, &patch);
+        let merged = applied(&canonical, &patch);
         assert_eq!(
             merged["plugins"]["p@m"]["project:/w/peer"]["version"],
             json!("2.0"),
@@ -1045,7 +1143,7 @@ mod tests {
                 { "scope": "project", "projectPath": "/w/peer", "version": "2.0" }
             ]}
         }));
-        let merged = apply_merge_patch(&canonical, &patch);
+        let merged = applied(&canonical, &patch);
         assert_eq!(
             merged["plugins"]["p@m"]["project:/w/peer"]["version"],
             json!("2.0"),

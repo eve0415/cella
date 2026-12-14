@@ -283,9 +283,7 @@ fn ingest_host(st: &mut DocSyncState, host_path: &Path, doc: SyncDoc) -> bool {
     // A parseable host file is a valid source, so the hub may speak from here on.
     st.seeded = true;
     let patch = cella_env::claude_code::diff_documents(doc, &st.host_snapshot, &incoming);
-    let merged = cella_env::claude_code::apply_merge_patch(&st.canonical, &patch);
-    let changed = merged != st.canonical;
-    st.canonical = merged;
+    let changed = cella_env::claude_code::merge_patch_in_place(&mut st.canonical, &patch);
     st.host_snapshot = incoming;
     changed
 }
@@ -330,9 +328,7 @@ pub async fn on_agent_change(
             debug!("doc sync: {doc:?} patch from {sender} dropped; hub has no source yet");
             return host_changed;
         }
-        let merged = cella_env::claude_code::apply_merge_patch(&st.canonical, &patch);
-        let patch_changed = merged != st.canonical;
-        st.canonical = merged;
+        let patch_changed = cella_env::claude_code::merge_patch_in_place(&mut st.canonical, &patch);
         // Deliberately never seeds: `patch` is a delta against a baseline this
         // daemon does not hold, so a non-empty one says nothing about how much
         // of the container's document canonical now has. `ConfigDocSnapshot` is
@@ -421,7 +417,7 @@ pub async fn on_agent_snapshot(
 
 /// Merge a container's whole document into canonical.
 ///
-/// Deliberately not `apply_merge_patch`: RFC 7386 reads a `null` as a tombstone,
+/// Deliberately not `merge_patch_in_place`: RFC 7386 reads a `null` as a tombstone,
 /// which is right for a patch and wrong for a document — a container whose file
 /// happens to hold `"k": null` would delete `k` from the host and every peer.
 /// Objects merge key by key; anything else takes the incoming value.

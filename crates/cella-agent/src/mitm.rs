@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -298,7 +299,7 @@ async fn accept_client_tls<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tls_config = match generate_server_config(host, config) {
+    let tls_config = match server_config_for(host, config) {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!("Failed to generate MITM cert for {host}: {e}");
@@ -306,7 +307,7 @@ where
             return None;
         }
     };
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let acceptor = TlsAcceptor::from(tls_config);
     match acceptor.accept(client).await {
         Ok(s) => Some(s),
         Err(e) => {
@@ -328,8 +329,8 @@ async fn connect_upstream_tls(
         .await
         .map_err(|e| format!("upstream connect failed: {e}"))?;
 
-    let extra = config.ca_cert_der.as_ref().map(std::slice::from_ref);
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(upstream_tls_config(extra)));
+    let connector =
+        tokio_rustls::TlsConnector::from(upstream_client_config(config, UpstreamAlpn::H2OrHttp11));
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("invalid server name: {e}"))?;
     let upstream_tls = connector
@@ -379,10 +380,8 @@ async fn connect_h1_upstream(
         .await
         .map_err(|e| format!("upstream connect: {e}"))?;
 
-    let extra = config.ca_cert_der.as_ref().map(std::slice::from_ref);
-    let mut tls_config = upstream_tls_config(extra);
-    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+    let connector =
+        tokio_rustls::TlsConnector::from(upstream_client_config(config, UpstreamAlpn::Http11Only));
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| format!("invalid server name: {e}"))?;
     let upstream_tls = connector
@@ -665,10 +664,61 @@ async fn get_or_connect_mux(
     }
 }
 
-fn generate_server_config(domain: &str, config: &AgentProxyConfig) -> Result<ServerConfig, String> {
-    let ca = load_ca_materials(config)?;
-    let ca_issuer = Issuer::from_params(&ca.params, &ca.key_pair);
+/// Most leaf server configs a [`MitmTlsCache`] keeps; inserting past it empties the cache, which then refills on demand.
+const SERVER_CONFIG_CACHE_CAP: usize = 256;
 
+/// TLS state built on first use from an [`AgentProxyConfig`]'s CA and reused for that config's lifetime.
+#[derive(Default)]
+pub struct MitmTlsCache {
+    issuer: OnceLock<Result<Issuer<'static, KeyPair>, String>>,
+    server_configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    upstream_h2_or_http11: OnceLock<Arc<rustls::ClientConfig>>,
+    upstream_http11_only: OnceLock<Arc<rustls::ClientConfig>>,
+}
+
+/// Which protocols an upstream connection offers in ALPN.
+#[derive(Clone, Copy)]
+enum UpstreamAlpn {
+    H2OrHttp11,
+    Http11Only,
+}
+
+/// The server config presenting a leaf for `host`, minted once per host and then served from the cache.
+fn server_config_for(host: &str, config: &AgentProxyConfig) -> Result<Arc<ServerConfig>, String> {
+    let cache = &config.mitm_tls;
+    let cached = cache
+        .server_configs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(host)
+        .cloned();
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+
+    let issuer = cache
+        .issuer
+        .get_or_init(|| load_ca_issuer(config))
+        .as_ref()
+        .map_err(String::clone)?;
+    let fresh = Arc::new(generate_server_config(host, issuer)?);
+
+    let mut configs = cache
+        .server_configs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if configs.len() >= SERVER_CONFIG_CACHE_CAP && !configs.contains_key(host) {
+        configs.clear();
+    }
+    let entry = Arc::clone(configs.entry(host.to_owned()).or_insert(fresh));
+    drop(configs);
+    Ok(entry)
+}
+
+fn generate_server_config(
+    domain: &str,
+    ca_issuer: &Issuer<'_, KeyPair>,
+) -> Result<ServerConfig, String> {
     let domain_key = KeyPair::generate().map_err(|e| format!("key generation: {e}"))?;
 
     let mut params = CertificateParams::default();
@@ -684,7 +734,7 @@ fn generate_server_config(domain: &str, config: &AgentProxyConfig) -> Result<Ser
     ));
 
     let domain_cert = params
-        .signed_by(&domain_key, &ca_issuer)
+        .signed_by(&domain_key, ca_issuer)
         .map_err(|e| format!("cert signing: {e}"))?;
 
     let cert_der = CertificateDer::from(domain_cert.der().to_vec());
@@ -696,12 +746,7 @@ fn generate_server_config(domain: &str, config: &AgentProxyConfig) -> Result<Ser
     Ok(config)
 }
 
-struct CaIssuerMaterials {
-    params: CertificateParams,
-    key_pair: KeyPair,
-}
-
-fn load_ca_materials(config: &AgentProxyConfig) -> Result<CaIssuerMaterials, String> {
+fn load_ca_issuer(config: &AgentProxyConfig) -> Result<Issuer<'static, KeyPair>, String> {
     let ca_key_pem = config
         .ca_key_pem
         .as_deref()
@@ -709,10 +754,29 @@ fn load_ca_materials(config: &AgentProxyConfig) -> Result<CaIssuerMaterials, Str
 
     let ca_key_pair = KeyPair::from_pem(ca_key_pem).map_err(|e| format!("parse CA key: {e}"))?;
 
-    Ok(CaIssuerMaterials {
-        params: cella_network::ca::ca_certificate_params(),
-        key_pair: ca_key_pair,
-    })
+    Ok(Issuer::new(
+        cella_network::ca::ca_certificate_params(),
+        ca_key_pair,
+    ))
+}
+
+/// The upstream client config for `alpn`, trusting the native roots plus the config's CA, built once per config.
+fn upstream_client_config(
+    config: &AgentProxyConfig,
+    alpn: UpstreamAlpn,
+) -> Arc<rustls::ClientConfig> {
+    let slot = match alpn {
+        UpstreamAlpn::H2OrHttp11 => &config.mitm_tls.upstream_h2_or_http11,
+        UpstreamAlpn::Http11Only => &config.mitm_tls.upstream_http11_only,
+    };
+    Arc::clone(slot.get_or_init(|| {
+        let extra = config.ca_cert_der.as_ref().map(std::slice::from_ref);
+        let mut tls_config = upstream_tls_config(extra);
+        if matches!(alpn, UpstreamAlpn::Http11Only) {
+            tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+        Arc::new(tls_config)
+    }))
 }
 
 fn cached_native_roots() -> Arc<rustls::RootCertStore> {
@@ -728,9 +792,7 @@ fn cached_native_roots() -> Arc<rustls::RootCertStore> {
         .clone()
 }
 
-pub fn upstream_tls_config(
-    additional_roots: Option<&[CertificateDer<'_>]>,
-) -> rustls::ClientConfig {
+fn upstream_tls_config(additional_roots: Option<&[CertificateDer<'_>]>) -> rustls::ClientConfig {
     let mut root_store = (*cached_native_roots()).clone();
     if let Some(roots) = additional_roots {
         for cert in roots {
@@ -883,20 +945,12 @@ mod tests {
         );
     }
 
-    /// End-to-end TLS over loopback using the MITM's own server config and an
-    /// rcgen-generated CA. The unit tests above only build configs; nothing
-    /// else in this crate completes a handshake without Docker, so without
-    /// this a broken crypto provider would reach CI unnoticed.
-    #[tokio::test]
-    async fn loopback_handshake_succeeds_with_installed_provider() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        install_crypto_provider();
-
+    /// A proxy config holding a freshly generated MITM CA.
+    fn config_with_ca() -> AgentProxyConfig {
         let ca_key = KeyPair::generate().unwrap();
-        let ca_params = cella_network::ca::ca_certificate_params();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
+        let ca_cert = cella_network::ca::ca_certificate_params()
+            .self_signed(&ca_key)
+            .unwrap();
         let json = serde_json::json!({
             "listen_port": 0,
             "mode": "denylist",
@@ -905,15 +959,27 @@ mod tests {
             "ca_key_pem": ca_key.serialize_pem(),
         })
         .to_string();
-        let config = AgentProxyConfig::from_json(&json).unwrap();
-        let server_config = generate_server_config("example.com", &config).unwrap();
+        AgentProxyConfig::from_json(&json).unwrap()
+    }
 
-        // Trust exactly the CA that signed the leaf the server will present.
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(ca_cert.der().to_vec()))
-            .unwrap();
-        let client_config = tls_client_config(roots);
+    /// A proxy config with no MITM CA.
+    fn config_without_ca() -> AgentProxyConfig {
+        let json =
+            serde_json::json!({"listen_port": 0, "mode": "denylist", "rules": []}).to_string();
+        AgentProxyConfig::from_json(&json).unwrap()
+    }
+
+    /// End-to-end TLS over loopback between the MITM's own server config and its own upstream client config, which must trust the config's CA.
+    /// The unit tests above only build configs; nothing else in this crate completes a handshake without Docker, so without this a broken crypto provider would reach CI unnoticed.
+    #[tokio::test]
+    async fn loopback_handshake_succeeds_with_installed_provider() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        install_crypto_provider();
+
+        let config = config_with_ca();
+        let server_config = server_config_for("example.com", &config).unwrap();
+        let client_config = upstream_client_config(&config, UpstreamAlpn::H2OrHttp11);
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -922,14 +988,14 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let acceptor = TlsAcceptor::from(Arc::new(server_config));
+            let acceptor = TlsAcceptor::from(server_config);
             let mut tls = acceptor.accept(stream).await.expect("server handshake");
             tls.write_all(b"pong").await.unwrap();
             tls.shutdown().await.unwrap();
         });
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let connector = tokio_rustls::TlsConnector::from(client_config);
         let domain = rustls::pki_types::ServerName::try_from("example.com").unwrap();
         let mut tls = connector
             .connect(domain, stream)
@@ -945,20 +1011,8 @@ mod tests {
     #[test]
     fn server_config_offers_h2_and_http11_alpn() {
         install_crypto_provider();
-        let ca_key = KeyPair::generate().unwrap();
-        let ca_params = cella_network::ca::ca_certificate_params();
-        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-
-        let json = serde_json::json!({
-            "listen_port": 0,
-            "mode": "denylist",
-            "rules": [],
-            "ca_cert_pem": ca_cert.pem(),
-            "ca_key_pem": ca_key.serialize_pem(),
-        })
-        .to_string();
-        let config = AgentProxyConfig::from_json(&json).unwrap();
-        let server_config = generate_server_config("example.com", &config).unwrap();
+        let config = config_with_ca();
+        let server_config = server_config_for("example.com", &config).unwrap();
         assert_eq!(
             server_config.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
@@ -966,13 +1020,83 @@ mod tests {
     }
 
     #[test]
-    fn upstream_config_offers_h2_and_http11_alpn() {
+    fn server_config_is_reused_per_host() {
         install_crypto_provider();
-        let config = upstream_tls_config(None);
+        let config = config_with_ca();
+
+        let first = server_config_for("a.example", &config).unwrap();
+        let again = server_config_for("a.example", &config).unwrap();
+        let other = server_config_for("b.example", &config).unwrap();
+
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn server_config_cache_empties_once_past_its_cap() {
+        install_crypto_provider();
+        let config = config_with_ca();
+        let first = server_config_for("h0.example", &config).unwrap();
+        for i in 1..SERVER_CONFIG_CACHE_CAP {
+            server_config_for(&format!("h{i}.example"), &config).unwrap();
+        }
+
+        let at_cap = server_config_for("h0.example", &config).unwrap();
+        assert!(Arc::ptr_eq(&first, &at_cap), "evicted before the cap");
+
+        server_config_for("one-more.example", &config).unwrap();
+        let past_cap = server_config_for("h0.example", &config).unwrap();
+        assert!(!Arc::ptr_eq(&first, &past_cap), "kept past the cap");
+    }
+
+    #[test]
+    fn cached_host_is_served_without_minting() {
+        install_crypto_provider();
+        let ca_key = KeyPair::generate().unwrap();
+        let issuer = Issuer::new(cella_network::ca::ca_certificate_params(), ca_key);
+        let seeded = Arc::new(generate_server_config("a.example", &issuer).unwrap());
+        let config = config_without_ca();
+        config
+            .mitm_tls
+            .server_configs
+            .lock()
+            .unwrap()
+            .insert("a.example".to_owned(), Arc::clone(&seeded));
+
+        let hit = server_config_for("a.example", &config).unwrap();
+
+        assert!(Arc::ptr_eq(&hit, &seeded));
+        assert!(server_config_for("b.example", &config).is_err());
+    }
+
+    #[test]
+    fn server_config_without_ca_key_fails() {
+        let config = config_without_ca();
+        let err = server_config_for("example.com", &config).unwrap_err();
+        assert!(err.contains("no CA key"), "{err}");
+    }
+
+    #[test]
+    fn upstream_client_configs_are_reused_per_alpn() {
+        install_crypto_provider();
+        let config = config_with_ca();
+
+        let any = upstream_client_config(&config, UpstreamAlpn::H2OrHttp11);
+        let h1 = upstream_client_config(&config, UpstreamAlpn::Http11Only);
+
+        assert!(Arc::ptr_eq(
+            &any,
+            &upstream_client_config(&config, UpstreamAlpn::H2OrHttp11)
+        ));
+        assert!(Arc::ptr_eq(
+            &h1,
+            &upstream_client_config(&config, UpstreamAlpn::Http11Only)
+        ));
         assert_eq!(
-            config.alpn_protocols,
+            any.alpn_protocols,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()]
         );
+        assert_eq!(h1.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     #[test]
