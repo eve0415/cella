@@ -83,6 +83,9 @@ pub struct AgentProxyConfig {
     /// Lazy-initialized multiplexed credential tunnel client.
     pub credential_mux:
         tokio::sync::Mutex<Option<std::sync::Arc<crate::credential_mux::CredentialMuxClient>>>,
+
+    /// MITM TLS state derived from the CA fields above, built on first use.
+    pub(crate) mitm_tls: crate::mitm::MitmTlsCache,
 }
 
 impl AgentProxyConfig {
@@ -137,6 +140,7 @@ impl AgentProxyConfig {
             container_name: raw.container_name,
             container_nonce: raw.container_nonce,
             credential_mux: tokio::sync::Mutex::new(None),
+            mitm_tls: crate::mitm::MitmTlsCache::default(),
         })
     }
 
