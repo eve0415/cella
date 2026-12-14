@@ -48,7 +48,7 @@ cargo install --git https://github.com/eve0415/cella cella-cli
 
 ### Pre-built binaries
 
-Download from [GitHub Releases](https://github.com/eve0415/cella/releases). Binaries are available for macOS (Intel, Apple Silicon) and Linux (x86_64, aarch64).
+Download from [GitHub Releases](https://github.com/eve0415/cella/releases). Binaries are available for macOS (Apple Silicon) and Linux (x86_64, aarch64).
 
 ## Quick Start
 
