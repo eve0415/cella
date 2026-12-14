@@ -475,13 +475,17 @@ async fn apply_canonical(st: &DocState, content: &str) {
     };
     let pending = pending_local_patch(st).await;
     let has_pending = !pending.as_object().is_some_and(serde_json::Map::is_empty);
+    let patched;
     let effective = if has_pending {
-        cella_env::claude_code::apply_merge_patch(&incoming, &pending)
+        let mut merged = incoming.clone();
+        cella_env::claude_code::merge_patch_in_place(&mut merged, &pending);
+        patched = merged;
+        &patched
     } else {
-        incoming.clone()
+        &incoming
     };
 
-    let local = to_local(st.doc, &effective, st.map.as_ref());
+    let local = to_local(st.doc, effective, st.map.as_ref());
     let hash = cella_filesync::sha256_hex(local.as_bytes());
     if *st.last_hash.lock().await == hash {
         // Already have this content — but still record the baseline, so a later
@@ -1063,7 +1067,8 @@ mod tests {
         );
 
         // What a hub with no host file makes of that delta: `{}` + patch.
-        let canonical = cella_env::claude_code::apply_merge_patch(&json!({}), &patch);
+        let mut canonical = json!({});
+        cella_env::claude_code::merge_patch_in_place(&mut canonical, &patch);
         apply_canonical(&st, &canonical.to_string()).await;
 
         let on_disk: serde_json::Value =

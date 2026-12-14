@@ -56,12 +56,18 @@ fn edited(doc: &Value) -> Value {
 }
 
 #[divan::bench(args = PROJECTS)]
-fn apply_small_patch(bencher: divan::Bencher, projects: usize) {
+fn merge_small_patch_in_place(bencher: divan::Bencher, projects: usize) {
     let base = document(projects);
     let patch = cella_env::claude_code::diff_merge_patch(&base, &edited(&base));
-    bencher.bench(|| {
-        cella_env::claude_code::apply_merge_patch(divan::black_box(&base), divan::black_box(&patch))
-    });
+    bencher
+        .with_inputs(|| base.clone())
+        .bench_local_values(|mut doc| {
+            cella_env::claude_code::merge_patch_in_place(
+                divan::black_box(&mut doc),
+                divan::black_box(&patch),
+            );
+            doc
+        });
 }
 
 #[divan::bench(args = PROJECTS)]
