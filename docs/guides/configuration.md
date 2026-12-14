@@ -186,7 +186,7 @@ version = "latest"
 
 Antigravity CLI (`agy`) updates itself. Its optional `[tools.antigravity]` table is empty, and `[tools.gemini] forward_config` controls its shared `~/.gemini/` mount.
 
-For headless OAuth sign-in, run `cella exec agy login --no-browser` and follow the prompts. Antigravity uses Linux Secret Service over D-Bus when available and can store the session in a file on headless systems. For API-key access, set `GEMINI_API_KEY` on the host and add `"modelProvider": "gemini"` to `~/.gemini/antigravity-cli/settings.json` in the container or on the host when the directory is forwarded. [Google Antigravity authentication docs](https://antigravity.google/docs/install/?tab=cli)
+For headless OAuth sign-in, run `cella exec agy login --no-browser` and follow the prompts. Antigravity uses Linux Secret Service over D-Bus when available and can store the session in a file on headless systems. For API-key access, set `GEMINI_API_KEY` on the host and add `"modelProvider": "gemini"` to `~/.gemini/antigravity-cli/settings.json` in the container or on the host when the directory is forwarded. [Google Antigravity authentication docs](https://antigravity.google/docs/install/?tab=cli), [Antigravity CLI changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md)
 
 The mount shares updater state in `~/.gemini/antigravity-cli/updater/` with the host. To disable updates inside the container, set `AGY_CLI_DISABLE_AUTO_UPDATE` to `"true"` in `containerEnv` in `devcontainer.json`. [Google Antigravity troubleshooting docs](https://antigravity.google/docs/cli/troubleshooting/)
 
