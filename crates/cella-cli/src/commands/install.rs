@@ -12,7 +12,7 @@ use cella_orchestrator::tool_install::ToolName;
 /// are hidden. Specify tool names or `--all` for non-interactive use.
 #[derive(Args)]
 pub struct InstallArgs {
-    /// Tools to install (e.g. `claude-code`, `codex`, `gemini`, `nvim`, `tmux`).
+    /// Tools to install (`antigravity`, `claude-code`, `codex`, `gemini`, `gemini-api`, `nvim`, `tmux`).
     pub tools: Vec<String>,
 
     /// Install all available tools.
@@ -50,8 +50,8 @@ pub struct InstallArgs {
 impl InstallArgs {
     pub async fn execute(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Validate flag combinations before any I/O
-        if let Some(ref ver) = self.version {
-            validate_version_flag(ver, &self.tools, self.all)?;
+        if self.version.is_some() {
+            validate_version_flag(&self.tools, self.all)?;
         }
 
         let client = self.backend.resolve_client().await?;
@@ -280,21 +280,27 @@ fn load_settings_with_version(
     .unwrap_or_default();
 
     if let Some(ver) = version {
-        for tool in tools {
-            match tool {
-                ToolName::ClaudeCode => settings.tools.claude_code.version = ver.to_string(),
-                ToolName::Codex => settings.tools.codex.version = ver.to_string(),
-                ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
-                ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
-                ToolName::Tmux => unreachable!("validated in validate_version_flag"),
-            }
+        for &tool in tools {
+            apply_version_override(&mut settings, tool, ver);
         }
     }
     settings
 }
 
+fn apply_version_override(settings: &mut cella_config::CellaConfig, tool: ToolName, ver: &str) {
+    match tool {
+        ToolName::ClaudeCode => settings.tools.claude_code.version = ver.to_string(),
+        ToolName::Codex => settings.tools.codex.version = ver.to_string(),
+        ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
+        ToolName::GeminiApi => settings.tools.gemini_api.version = ver.to_string(),
+        ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
+        ToolName::Antigravity | ToolName::Tmux => {
+            unreachable!("validated in validate_version_flag")
+        }
+    }
+}
+
 fn validate_version_flag(
-    _version: &str,
     tools: &[String],
     all: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -311,10 +317,8 @@ fn validate_version_flag(
     let Some(tool) = ToolName::from_config_name(name) else {
         return Err(format!("Unknown tool: {name}").into());
     };
-    if tool == ToolName::Tmux {
-        return Err(
-            "tmux does not support --version (installed via system package manager)".into(),
-        );
+    if let Some(why) = tool.version_pin_unsupported() {
+        return Err(format!("{} does not support --version ({why})", tool.config_name()).into());
     }
     Ok(())
 }
@@ -381,33 +385,58 @@ mod tests {
     #[test]
     fn validate_version_single_tool_ok() {
         let tools = vec!["claude-code".to_string()];
-        assert!(validate_version_flag("1.0.0", &tools, false).is_ok());
+        assert!(validate_version_flag(&tools, false).is_ok());
     }
 
     #[test]
     fn validate_version_rejects_all() {
         let tools = vec!["claude-code".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, true).unwrap_err();
+        let err = validate_version_flag(&tools, true).unwrap_err();
         assert!(err.to_string().contains("--all"));
     }
 
     #[test]
     fn validate_version_rejects_multiple_tools() {
         let tools = vec!["claude-code".to_string(), "codex".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, false).unwrap_err();
+        let err = validate_version_flag(&tools, false).unwrap_err();
         assert!(err.to_string().contains("single tool"));
     }
 
     #[test]
     fn validate_version_rejects_tmux() {
         let tools = vec!["tmux".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, false).unwrap_err();
-        assert!(err.to_string().contains("tmux"));
+        let err = validate_version_flag(&tools, false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "tmux does not support --version (installed via system package manager)"
+        );
+    }
+
+    #[test]
+    fn validate_version_rejects_antigravity() {
+        let tools = vec!["antigravity".to_string()];
+        let err = validate_version_flag(&tools, false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "antigravity does not support --version (the CLI updates itself)"
+        );
+    }
+
+    #[test]
+    fn validate_version_accepts_gemini_api() {
+        assert!(validate_version_flag(&["gemini-api".into()], false).is_ok());
+    }
+
+    #[test]
+    fn version_override_sets_gemini_api_version() {
+        let mut settings = cella_config::CellaConfig::default();
+        apply_version_override(&mut settings, ToolName::GeminiApi, "v0.7.0");
+        assert_eq!(settings.tools.gemini_api.version, "v0.7.0");
     }
 
     #[test]
     fn validate_version_rejects_no_tools() {
-        let err = validate_version_flag("1.0.0", &[], false).unwrap_err();
+        let err = validate_version_flag(&[], false).unwrap_err();
         assert!(err.to_string().contains("requires"));
     }
 }

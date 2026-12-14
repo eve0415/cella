@@ -4,7 +4,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## Summary
 
-cella installs and configures AI coding tools and supporting development tools inside dev containers. Three AI coding tools (Claude Code, Codex CLI, Gemini CLI) and two supporting tools (Neovim, tmux) are managed through a unified installation pipeline, host configuration forwarding (directory bind mounts plus seeded copies for single-file configs, with live bidirectional sync for `~/.claude.json`), and live credential injection at exec time. Tools are opt-in -- none are installed by default. The `cella-tool-install` crate centralizes all installation logic so that `cella up` and `cella install` share the same code paths, idempotency checks, and verification steps.
+cella installs four AI coding tools (Antigravity CLI, Claude Code, Codex CLI, Gemini CLI), one API client (Gemini API CLI), and two supporting tools (Neovim and tmux) inside dev containers. Installation is opt-in and uses the same `cella-tool-install` pipeline for `cella up` and `cella install`. Configuration forwarding uses directory bind mounts and seeded copies of single-file configs, with live bidirectional sync for `~/.claude.json`. Provider credentials are injected at exec time.
 
 ## Architecture
 
@@ -42,8 +42,8 @@ flowchart TB
 
 | Crate | Role |
 |---|---|
-| `cella-tool-install` | Installation logic for all five tools: idempotency checks, dependency provisioning, installer execution, callable verification, `/usr/local/bin` symlinking |
-| `cella-config` | `[tools]` TOML schema: `Tools`, `ClaudeCode`, `Codex`, `Gemini`, `Nvim`, `Tmux` settings structs with `deny_unknown_fields` |
+| `cella-tool-install` | Installation logic for all seven tools, including idempotency checks, dependency provisioning, installer execution, callable verification, and `/usr/local/bin` symlinking |
+| `cella-config` | `[tools]` TOML schema with `Tools`, `Antigravity`, `ClaudeCode`, `Codex`, `Gemini`, `GeminiApi`, `Nvim`, and `Tmux` settings structs using `deny_unknown_fields` |
 | `cella-env` | Host config path detection (`claude_code`, `codex`, `gemini`, `nvim`, `tmux` modules), AI key detection (`ai_keys` module), container path computation |
 | `cella-cli` | `cella install` command: interactive picker, `--version` override, `--all` flag. `cella exec` / `cella shell`: live credential injection |
 | `cella-orchestrator` | Re-exports `cella-tool-install` as `tool_install`, wires installation into the `cella up` lifecycle, phantom token generation |
@@ -52,15 +52,17 @@ flowchart TB
 
 | Tool | Config Key | Binary | Package / Source | Install Method |
 |---|---|---|---|---|
+| Antigravity CLI | `antigravity` | `agy` | `antigravity.google/cli/install.sh` | Native installer via curl |
 | Claude Code | `claude-code` | `claude` | `claude.ai/install.sh` | Native installer via curl |
 | Codex CLI | `codex` | `codex` | `@openai/codex` (npm) | `npm install -g` |
 | Gemini CLI | `gemini` | `gemini` | `@google/gemini-cli` (npm) | `npm install -g` |
+| Gemini API CLI | `gemini-api` | `gemini-api` | `google-gemini/gemini-api-cli` releases | Native installer via curl |
 | Neovim | `nvim` | `nvim` | GitHub releases | Tarball extract to `/usr/local` |
 | tmux | `tmux` | `tmux` | System package manager | apt-get, apk, dnf, pacman, or zypper |
 
 ### Tool Categories
 
-**AI coding tools** (Claude Code, Codex, Gemini) share three capabilities: version pinning, host config forwarding, and AI provider key injection. They are the primary consumers of the credential integration subsystem.
+**AI tools** receive provider keys through credential forwarding. Claude Code, Codex, and Gemini CLI support version pins and host config forwarding. Antigravity CLI updates itself and shares Gemini CLI's config mount. Gemini API CLI supports version pins and keeps its config inside the container.
 
 **Supporting tools** (Neovim, tmux) provide the terminal editing and multiplexing environment that AI coding tools operate within. They support config forwarding but have no credential requirements.
 
@@ -89,14 +91,16 @@ Both entry points use the same `install_tools()` function from `cella-tool-insta
 
 ### Idempotency
 
-Every installer MUST check whether the requested version is already present before running:
+Installers with version probes check the installed version before running:
 
+- **Antigravity CLI** skips installation when `agy --version` exits 0 as the remote user.
 - **Claude Code**: `claude --version` -- if the output contains the pinned version (or any version when `"latest"` / `"stable"` is requested), installation is skipped.
 - **Codex / Gemini**: `<binary> --version` -- same logic as Claude Code.
+- **Gemini API CLI** runs `gemini-api version --output-format=json --color=never` as the remote user. For `"latest"`, any exit 0 skips installation. For a pin, the `version` field of the last JSON line of output must exactly match the pin, after removing an optional leading `v` from both. Reading the last JSON line skips login-shell startup output, and `--color=never` keeps `FORCE_COLOR` from wrapping the JSON in escape codes. The probe avoids `--version` because `v0.3.0` rejects that flag and later releases print it as JSON when `GEMINI_OUTPUT_FORMAT=json` is set.
 - **Neovim**: Separate install path (no pre-check against version output; always installs).
 - **tmux**: `which tmux` -- installed if the binary exists on PATH.
 
-When the idempotency check determines the tool is already installed, the installer returns `None` and no exec commands are issued.
+When the idempotency check finds a suitable version, the installer returns `None` and the callable verification still runs.
 
 ### Dependency Provisioning
 
@@ -120,6 +124,15 @@ Node.js availability is checked using the probed user environment PATH (from `us
 
 ### Install Methods
 
+**Antigravity CLI** runs the vendor installer as the remote user with the probed environment when available.
+
+```sh
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+```
+
+The installer writes `~/.local/bin/agy` and runs `agy install` to configure the shell profiles used to find the binary.
+It exits 0 without reinstalling when `~/.local/bin/agy` already exists, so after it exits 0 cella runs `"$HOME/.local/bin/agy" --version` as the remote user and fails the step when that does not exit 0.
+
 **Claude Code** uses the official native installer:
 ```sh
 curl -fsSL https://claude.ai/install.sh | bash -s <version>
@@ -142,6 +155,17 @@ The redirect is written to the user's `~/.npmrc` (so later manual upgrades keep 
 Verification then runs against the real login-shell environment, so it judges what `cella exec` will actually resolve.
 Because that check cannot tell a redirected binary from a same-named one already on PATH, the redirected binary is symlinked into `/usr/local/bin` before verifying; a symlink that cannot be created (a pre-existing regular file is never overwritten) is not fatal.
 `$HOME/.local/bin` is already on PATH via cella's shell integration, and is where the Claude Code installer lands too.
+
+**Gemini API CLI** runs the vendor installer as root and installs `gemini-api` into `/usr/local/bin`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash && chown root:root /usr/local/bin/gemini-api
+curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash && chown root:root /usr/local/bin/gemini-api
+```
+
+The installer verifies the archive against the release's `checksums.txt`. cella adds the `v` prefix to bare pins. The release archive records a non-root owner that extraction as root keeps, so cella resets the binary to `root:root`. After every install, cella runs the version probe again and fails the step when the `gemini-api` on the login PATH does not run, or does not report the pin.
+
+Both vendor installers run under `bash -o pipefail -c`, so a failed download fails the step instead of piping an empty script into `bash`. `v0.3.0` is the first pinnable release because earlier releases lack the checksum asset. [Gemini API CLI releases](https://github.com/google-gemini/gemini-api-cli/releases)
 
 **Neovim** downloads from GitHub releases:
 ```
@@ -182,12 +206,12 @@ The `/usr/local/bin` symlink remediation refuses to overwrite existing regular f
 
 `install_tools()` runs installation branches concurrently using `tokio::join!`:
 
-- **Claude Code** runs independently (curl-based, no npm dependency).
+- **Antigravity CLI**, **Claude Code**, and **Gemini API CLI** each have an independent installer branch and run without npm.
 - **Codex and Gemini** run sequentially within their branch to avoid npm global lock contention.
 - **Neovim** runs independently.
 - **tmux** runs independently.
 
-This gives maximum parallelism: Claude Code, Neovim, and tmux install simultaneously, while Codex and Gemini serialize only against each other.
+Each installer branch contributes its failures to the total reported to the caller.
 
 ## Configuration Forwarding
 
@@ -195,19 +219,21 @@ Configuration forwarding shares host tool configuration into the container at cr
 
 ### Per-Tool Forwarding
 
-Each tool's `forward_config` setting (default: `true`) controls whether its host config is forwarded. When enabled, cella pre-creates any absent config paths on the host before building mount specs.
+The tools in this table forward host config by default. Set `forward_config = false` in the corresponding tool settings to disable forwarding. `[tools.gemini] forward_config` controls the single mount shared by Gemini CLI and Antigravity CLI. When forwarding is enabled, cella pre-creates any absent config paths on the host before building mount specs.
 
 | Tool | Host Path(s) | Container Path(s) | Mechanism |
 |---|---|---|---|
 | Claude Code | `~/.claude.json` | `$HOME/.claude.json` | **Seeded copy + live sync** (not a mount) |
 | Claude Code | `~/.claude/` | `$HOME/.claude/` | Bind mount (empty dir pre-created, mode 0700) |
 | Codex | `~/.codex/` | `$HOME/.codex/` | Bind mount (empty dir pre-created, mode 0700) |
-| Gemini | `~/.gemini/` | `$HOME/.gemini/` | Bind mount (empty dir pre-created, mode 0700) |
+| Gemini CLI and Antigravity CLI | `~/.gemini/` | `$HOME/.gemini/` | Bind mount (empty dir pre-created, mode 0700) |
 | Neovim | `~/.config/nvim/` (or `config_path`) | `$HOME/.config/nvim/` | Bind mount (empty dir pre-created, mode 0700) |
 | tmux | `~/.tmux.conf` | `$HOME/.tmux.conf` | **Seeded copy at create** (not a mount) |
 | tmux | `~/.config/tmux/` (or `config_path`) | `$HOME/.config/tmux/` | Bind mount |
 
 Container paths are computed from the remote user: `/home/<user>` for regular users, `/root` for root. Directory configs are bind-mounted; the two single-file configs (`~/.claude.json`, `~/.tmux.conf`) are **seeded as regular files** rather than bind-mounted — see below.
+
+The `~/.gemini/` mount includes Antigravity CLI config under `antigravity-cli/` and `config/`. The host and container share `~/.gemini/antigravity-cli/updater/` lock and debounce state. Set `AGY_CLI_DISABLE_AUTO_UPDATE` to `"true"` in `containerEnv` to disable the container updater. [Google Antigravity troubleshooting docs](https://antigravity.google/docs/cli/troubleshooting/)
 
 ### Single-File Configs: Copy Instead of Mount
 
@@ -311,7 +337,11 @@ When `config_path` is set, the default host path is not pre-created. Tilde expan
 
 ## Credential Integration
 
-AI coding tools require API keys to function. cella handles credential injection with two modes depending on the `credentials.protect` setting.
+For API-key authentication, cella handles credential injection based on the `credentials.protect` setting.
+
+Gemini CLI, Antigravity CLI, and Gemini API CLI use the existing Gemini provider. In API-key mode Antigravity reads `GEMINI_API_KEY` when `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`. For headless OAuth sign-in, use `agy login --no-browser`. Antigravity uses the system keyring when available and can fall back to file-backed tokens in a headless container without D-Bus. [Google Antigravity authentication docs](https://antigravity.google/docs/install/?tab=cli), [Antigravity CLI changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md)
+
+Gemini API CLI resolves credentials from flags, environment variables, the OS keychain, and then its config file. On Linux without D-Bus, `gemini-api auth login` saves the key in plain text to `~/.config/gemini-api/config.yaml`. `GEMINI_NO_KEYRING=true` in `containerEnv` explicitly selects file storage. Credential protection cannot carry the WebSocket connections used by `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`. [Gemini API CLI docs](https://github.com/google-gemini/gemini-api-cli)
 
 ### Direct Injection (protect = false)
 
@@ -364,13 +394,15 @@ When `enabled = false`, all per-provider toggles are ignored and no AI keys are 
 
 ### Version Specifiers
 
-Each tool accepts version specifiers in its configuration:
+Version support varies by tool.
 
 | Tool | Config Field | Accepted Values | Default |
 |---|---|---|---|
+| Antigravity CLI | N/A | Self-updating | N/A |
 | Claude Code | `tools.claude-code.version` | `"latest"`, `"stable"`, or pinned (e.g., `"1.0.58"`) | `"latest"` |
 | Codex | `tools.codex.version` | `"latest"` or pinned (e.g., `"0.1.2"`) | `"latest"` |
 | Gemini | `tools.gemini.version` | `"latest"` or pinned (e.g., `"0.1.2"`) | `"latest"` |
+| Gemini API CLI | `tools.gemini-api.version` | `"latest"` or a pin at or above `v0.3.0`, with an optional leading `v` | `"latest"` |
 | Neovim | `tools.nvim.version` | `"stable"`, `"nightly"`, or pinned (e.g., `"0.10.3"`) | `"stable"` |
 | tmux | N/A | Installed via system package manager; no version pinning | N/A |
 
@@ -385,18 +417,20 @@ cella install claude-code --version 1.0.58
 Constraints:
 - `--version` MUST specify exactly one tool name.
 - `--version` MUST NOT be combined with `--all`.
-- `--version` is not supported for tmux (system package manager controls the version).
+- `--version` is unavailable for Antigravity CLI and tmux. Antigravity updates itself, and the system package manager controls the tmux version.
 
-When `--version` is specified, the idempotency check is bypassed -- the installer runs regardless of the installed version.
+When `--version` is specified, the CLI skips the initial installed-tool filter. The installer still checks whether the requested version is present.
 
 ### Latest Resolution
 
 For npm-based tools (Codex, Gemini), `"latest"` resolves to whatever version npm's registry returns for `npm install -g <package>` (no `@version` suffix). For Claude Code, `"latest"` and `"stable"` are passed directly to the native installer script. For Neovim, `"stable"` and `"nightly"` map to the corresponding GitHub release tags.
 
+For Gemini API CLI, cella passes `GEMINI_VERSION=latest` and the vendor script resolves it to the latest GitHub release. cella always sets `GEMINI_VERSION`, so a value inherited from the container environment cannot select the release.
+
 ### Pinned Version Behavior
 
 When a specific version is pinned:
-- The idempotency check compares the installed version output against the pinned version string (substring match).
+- Claude Code, Codex, and Gemini CLI use a substring match. Gemini API CLI compares the JSON `version` field exactly, after stripping an optional leading `v` from it and from the pin.
 - If the installed version matches, installation is skipped.
 - If the installed version does not match, the installer runs to upgrade or downgrade.
 
@@ -407,8 +441,10 @@ Full `[tools]` section in `cella.toml` (see [Configuration Guide](../guides/conf
 ```toml
 [tools]
 # Tools to install eagerly during `cella up`.
-# Valid values: "claude-code", "codex", "gemini", "nvim", "tmux"
+# Valid values are "antigravity", "claude-code", "codex", "gemini", "gemini-api", "nvim", and "tmux".
 install = ["claude-code", "nvim"]
+
+[tools.antigravity]
 
 [tools.claude-code]
 forward_config = true     # bind-mount ~/.claude/ and ~/.claude.json (default: true)
@@ -420,8 +456,11 @@ database = "container"    # "container" or "host" (default: "container")
 version = "latest"        # "latest" or pinned e.g. "0.1.2" (default: "latest")
 
 [tools.gemini]
-forward_config = true     # bind-mount ~/.gemini/ (default: true)
+forward_config = true     # Share ~/.gemini/ with Gemini CLI and Antigravity CLI.
 version = "latest"        # "latest" or pinned e.g. "0.1.2" (default: "latest")
+
+[tools.gemini-api]
+version = "latest"        # Use "latest" or a release pin such as "v0.7.0".
 
 [tools.nvim]
 forward_config = true     # bind-mount nvim config (default: true)
@@ -439,7 +478,11 @@ forward_config = true     # bind-mount tmux config (default: true)
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `install` | `string[]` | `[]` | Tools to install during `cella up`. Valid: `"claude-code"`, `"codex"`, `"gemini"`, `"nvim"`, `"tmux"` |
+| `install` | `string[]` | `[]` | Tools to install during `cella up`. Valid values are `"antigravity"`, `"claude-code"`, `"codex"`, `"gemini"`, `"gemini-api"`, `"nvim"`, and `"tmux"` |
+
+#### `[tools.antigravity]`
+
+The optional table is empty. The CLI updates itself and uses the config mount controlled by `[tools.gemini] forward_config`.
 
 #### `[tools.claude-code]`
 
@@ -460,8 +503,14 @@ forward_config = true     # bind-mount tmux config (default: true)
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `forward_config` | `bool` | `true` | Bind-mount `~/.gemini/` from host |
+| `forward_config` | `bool` | `true` | Bind-mount `~/.gemini/` from host for Gemini CLI and Antigravity CLI |
 | `version` | `string` | `"latest"` | `"latest"` or pinned semver |
+
+#### `[tools.gemini-api]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `version` | `string` | `"latest"` | `"latest"` or a pin at or above `v0.3.0`, with an optional leading `v` |
 
 #### `[tools.nvim]`
 
@@ -486,7 +535,7 @@ All tool config sections use strict validation -- unknown fields are rejected at
 
 | Condition | Behavior |
 |---|---|
-| Unknown tool name in `[tools] install` | Warning logged, tool skipped. Valid names: `claude-code`, `codex`, `gemini`, `nvim`, `tmux`. |
+| Unknown tool name in `[tools] install` | Warning logged, tool skipped. Valid names are `antigravity`, `claude-code`, `codex`, `gemini`, `gemini-api`, `nvim`, and `tmux`. |
 | npm not available and required | Codex/Gemini step fails with "Node.js/npm not available". Other tools proceed. |
 | npm prefix cannot be made writable | Warning logged, the install is attempted anyway so npm's own error reaches the user. |
 | Another binary of the same name resolves first | Step marked failed, naming both the path installed to and the path that resolves. Only checked when the prefix was redirected. |

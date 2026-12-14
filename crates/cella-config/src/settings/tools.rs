@@ -1,15 +1,18 @@
 use serde::Deserialize;
 
-use super::{ClaudeCode, Codex, Gemini, Nvim, Tmux};
+use super::{Antigravity, ClaudeCode, Codex, Gemini, GeminiApi, Nvim, Tmux};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Tools {
     /// Tools to eagerly install during `cella up`.
     ///
-    /// Valid values: `"claude-code"`, `"codex"`, `"gemini"`, `"nvim"`, `"tmux"`.
+    /// Valid values: `"antigravity"`, `"claude-code"`, `"codex"`, `"gemini"`, `"gemini-api"`, `"nvim"`, `"tmux"`.
     #[serde(default)]
     pub install: Vec<String>,
+
+    #[serde(default)]
+    pub antigravity: Antigravity,
 
     #[serde(default, rename = "claude-code")]
     pub claude_code: ClaudeCode,
@@ -19,6 +22,9 @@ pub struct Tools {
 
     #[serde(default)]
     pub gemini: Gemini,
+
+    #[serde(default, rename = "gemini-api")]
+    pub gemini_api: GeminiApi,
 
     #[serde(default)]
     pub nvim: Nvim,
@@ -60,6 +66,43 @@ version = "0.1.2"
     fn unknown_tool_rejected() {
         let result = toml::from_str::<Tools>("[unknown_tool]\nforward_config = true\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn antigravity_accepts_an_empty_table() {
+        assert!(toml::from_str::<Tools>("[antigravity]").is_ok());
+    }
+
+    #[test]
+    fn antigravity_rejects_unknown_fields() {
+        for field in [r#"version = "1""#, "forward_config = false"] {
+            assert!(toml::from_str::<Tools>(&format!("[antigravity]\n{field}")).is_err());
+        }
+    }
+
+    #[test]
+    fn gemini_api_version_defaults_to_latest() {
+        for input in ["", "[gemini-api]"] {
+            let tools: Tools = toml::from_str(input).unwrap();
+            assert_eq!(tools.gemini_api.version, "latest");
+        }
+    }
+
+    #[test]
+    fn gemini_api_accepts_a_version_pin() {
+        let tools: Tools = toml::from_str("[gemini-api]\nversion = \"0.7.0\"").unwrap();
+        assert_eq!(tools.gemini_api.version, "0.7.0");
+    }
+
+    #[test]
+    fn gemini_api_rejects_unknown_fields() {
+        assert!(toml::from_str::<Tools>("[gemini-api]\nforward_config = true").is_err());
+    }
+
+    #[test]
+    fn install_list_accepts_antigravity_and_gemini_api() {
+        let tools: Tools = toml::from_str(r#"install = ["antigravity", "gemini-api"]"#).unwrap();
+        assert_eq!(tools.install, ["antigravity", "gemini-api"]);
     }
 
     #[test]

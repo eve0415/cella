@@ -117,7 +117,7 @@ Controls tool installation and host config forwarding for dev tools. Tools are *
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `install` | list | `[]` | Tools to install during `cella up`. Valid values: `"claude-code"`, `"codex"`, `"gemini"`, `"nvim"`, `"tmux"` |
+| `install` | list | `[]` | Tools to install during `cella up`. Valid values are `"antigravity"`, `"claude-code"`, `"codex"`, `"gemini"`, `"gemini-api"`, `"nvim"`, and `"tmux"` |
 
 ```toml
 [tools]
@@ -131,8 +131,10 @@ Install tools into a running container:
 ```sh
 cella install                    # interactive selector
 cella install claude-code nvim   # install specific tools
+cella install antigravity gemini-api  # install specific tools
 cella install --all              # install everything
 cella install codex --version 0.1.2  # pin a version
+cella install gemini-api --version 0.7.0  # pin a version
 ```
 
 After installing, run tools with `cella exec`:
@@ -180,11 +182,21 @@ Set `database = "host"` to keep the databases on the mount instead.
 version = "latest"
 ```
 
+#### `[tools.antigravity]`
+
+Antigravity CLI (`agy`) updates itself. Its optional `[tools.antigravity]` table is empty, and `[tools.gemini] forward_config` controls its shared `~/.gemini/` mount.
+
+For headless OAuth sign-in, run `cella exec agy login --no-browser` and follow the prompts. Antigravity uses Linux Secret Service over D-Bus when available and can store the session in a file on headless systems. For API-key access, set `GEMINI_API_KEY` on the host and add `"modelProvider": "gemini"` to `~/.gemini/antigravity-cli/settings.json` in the container or on the host when the directory is forwarded. [Google Antigravity authentication docs](https://antigravity.google/docs/install/?tab=cli), [Antigravity CLI changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md)
+
+The mount shares updater state in `~/.gemini/antigravity-cli/updater/` with the host. To disable updates inside the container, set `AGY_CLI_DISABLE_AUTO_UPDATE` to `"true"` in `containerEnv` in `devcontainer.json`. [Google Antigravity troubleshooting docs](https://antigravity.google/docs/cli/troubleshooting/)
+
 #### `[tools.gemini]`
+
+Since June 18, 2026, Google has directed Gemini CLI users on the free, Google AI Pro, and Google AI Ultra tiers to Antigravity CLI. Gemini CLI remains available with Gemini Code Assist Standard or Enterprise and paid Gemini API keys. [Gemini Code Assist docs](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals), [Google Developers Blog](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `forward_config` | bool | `true` | Bind-mount host config into the container |
+| `forward_config` | bool | `true` | Bind-mount the shared Gemini CLI and Antigravity CLI config directory into the container |
 | `version` | string | `"latest"` | `"latest"` or a pinned version like `"0.1.2"` |
 
 Host paths mounted when `forward_config = true`:
@@ -194,6 +206,18 @@ Host paths mounted when `forward_config = true`:
 [tools.gemini]
 version = "latest"
 ```
+
+#### `[tools.gemini-api]`
+
+Gemini API CLI (`gemini-api`) provides terminal and script access to the Gemini API. It uses the existing `GEMINI_API_KEY` forwarding and keeps its config inside the container.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `version` | string | `"latest"` | `"latest"` or a pin such as `"0.7.0"` or `"v0.7.0"`. The first pinnable release is `v0.3.0`. |
+
+Without D-Bus, `gemini-api auth login` saves the key in plain text in `~/.config/gemini-api/config.yaml`. Set `GEMINI_NO_KEYRING` to `"true"` in `containerEnv` to select file storage explicitly. [Gemini API CLI docs](https://github.com/google-gemini/gemini-api-cli)
+
+The WebSocket connections used by `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`, are unavailable under [credential protection](credential-protection.md).
 
 #### `[tools.nvim]`
 

@@ -1,7 +1,6 @@
 //! Tool installation helpers for dev container tools.
 //!
-//! Centralizes install logic for all tools (Claude Code, Codex, Gemini, nvim,
-//! tmux) so both `cella up` and `cella install` share the same code paths.
+//! Centralizes install logic so both `cella up` and `cella install` share the same code paths.
 
 mod pkg;
 
@@ -28,27 +27,33 @@ type ProbedEnv = HashMap<String, String>;
 /// Identifies an installable tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolName {
+    Antigravity,
     ClaudeCode,
     Codex,
     Gemini,
+    GeminiApi,
     Nvim,
     Tmux,
 }
 
 impl ToolName {
     pub const ALL: &[Self] = &[
+        Self::Antigravity,
         Self::ClaudeCode,
         Self::Codex,
         Self::Gemini,
+        Self::GeminiApi,
         Self::Nvim,
         Self::Tmux,
     ];
 
     pub fn from_config_name(name: &str) -> Option<Self> {
         match name {
+            "antigravity" => Some(Self::Antigravity),
             "claude-code" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
+            "gemini-api" => Some(Self::GeminiApi),
             "nvim" => Some(Self::Nvim),
             "tmux" => Some(Self::Tmux),
             _ => None,
@@ -57,9 +62,11 @@ impl ToolName {
 
     pub const fn config_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::GeminiApi => "gemini-api",
             Self::Nvim => "nvim",
             Self::Tmux => "tmux",
         }
@@ -67,9 +74,11 @@ impl ToolName {
 
     pub const fn binary_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "agy",
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
+            Self::GeminiApi => "gemini-api",
             Self::Nvim => "nvim",
             Self::Tmux => "tmux",
         }
@@ -77,20 +86,33 @@ impl ToolName {
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "Antigravity CLI",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::Gemini => "Gemini CLI",
+            Self::GeminiApi => "Gemini API CLI",
             Self::Nvim => "nvim",
             Self::Tmux => "tmux",
+        }
+    }
+
+    /// Why the tool cannot be pinned to a version, or `None` when it can.
+    pub const fn version_pin_unsupported(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("the CLI updates itself"),
+            Self::Tmux => Some("installed via system package manager"),
+            Self::ClaudeCode | Self::Codex | Self::Gemini | Self::GeminiApi | Self::Nvim => None,
         }
     }
 
     /// Map a binary name (as typed by the user) to a `ToolName`.
     pub fn from_binary_name(name: &str) -> Option<Self> {
         match name {
+            "agy" => Some(Self::Antigravity),
             "claude" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
+            "gemini-api" => Some(Self::GeminiApi),
             "nvim" => Some(Self::Nvim),
             "tmux" => Some(Self::Tmux),
             _ => None,
@@ -110,7 +132,7 @@ pub fn resolve_tool_names(names: &[String]) -> Vec<ToolName> {
         .iter()
         .filter_map(|name| {
             ToolName::from_config_name(name).or_else(|| {
-                warn!("Unknown tool name in install list: {name:?} (valid: claude-code, codex, gemini, nvim, tmux)");
+                warn!("Unknown tool name in install list: {name:?} (valid: antigravity, claude-code, codex, gemini, gemini-api, nvim, tmux)");
                 None
             })
         })
@@ -126,6 +148,15 @@ pub async fn is_tool_installed(
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
     match tool {
+        ToolName::Antigravity => probe_native_tool_version(
+            client,
+            container_id,
+            remote_user,
+            tool.binary_name(),
+            probed_env,
+        )
+        .await
+        .is_ok_and(|result| result.exit_code == 0),
         ToolName::ClaudeCode => {
             is_claude_code_installed(client, container_id, remote_user, "latest", probed_env).await
         }
@@ -150,6 +181,9 @@ pub async fn is_tool_installed(
                 probed_env,
             )
             .await
+        }
+        ToolName::GeminiApi => {
+            is_gemini_api_installed(client, container_id, remote_user, "latest", probed_env).await
         }
         ToolName::Nvim => is_nvim_installed(client, container_id, remote_user).await,
         ToolName::Tmux => is_tmux_installed(client, container_id, remote_user).await,
@@ -420,6 +454,43 @@ async fn npm_available_on_path(
         .is_ok_and(|r| r.exit_code == 0)
 }
 
+async fn probe_native_tool_version(
+    client: &dyn ContainerBackend,
+    container_id: &str,
+    remote_user: &str,
+    binary: &str,
+    probed_env: Option<&ProbedEnv>,
+) -> Result<ExecResult, BackendError> {
+    probe_as_remote_user(
+        client,
+        container_id,
+        remote_user,
+        &format!("{binary} --version"),
+        probed_env,
+    )
+    .await
+}
+
+async fn probe_as_remote_user(
+    client: &dyn ContainerBackend,
+    container_id: &str,
+    remote_user: &str,
+    command: &str,
+    probed_env: Option<&ProbedEnv>,
+) -> Result<ExecResult, BackendError> {
+    client
+        .exec_command(
+            container_id,
+            &ExecOptions {
+                cmd: tool_shell_cmd(probed_env, command),
+                user: Some(remote_user.to_string()),
+                env: tool_exec_env(probed_env),
+                working_dir: None,
+            },
+        )
+        .await
+}
+
 // ── Claude Code ──────────────────────────────────────────────────────────────
 
 /// Check if Claude Code is already installed at the desired version.
@@ -431,17 +502,14 @@ pub async fn is_claude_code_installed(
     version: &str,
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
-    let version_check = client
-        .exec_command(
-            container_id,
-            &ExecOptions {
-                cmd: tool_shell_cmd(probed_env, "claude --version"),
-                user: Some(remote_user.to_string()),
-                env: tool_exec_env(probed_env),
-                working_dir: None,
-            },
-        )
-        .await;
+    let version_check = probe_native_tool_version(
+        client,
+        container_id,
+        remote_user,
+        ToolName::ClaudeCode.binary_name(),
+        probed_env,
+    )
+    .await;
 
     if let Ok(result) = &version_check
         && result.exit_code == 0
@@ -549,6 +617,193 @@ pub async fn run_claude_install(
         })
 }
 
+// ── Antigravity CLI ──────────────────────────────────────────────────────────
+
+async fn install_antigravity(ctx: &InstallCtx<'_>) -> Option<ExecResult> {
+    if probe_native_tool_version(
+        ctx.client,
+        ctx.container_id,
+        ctx.remote_user,
+        "agy",
+        ctx.probed_env,
+    )
+    .await
+    .is_ok_and(|result| result.exit_code == 0)
+    {
+        debug!("Antigravity CLI install skipped (already installed)");
+        return None;
+    }
+
+    let result = ctx
+        .client
+        .exec_command(
+            ctx.container_id,
+            &ExecOptions {
+                cmd: piped_installer_cmd(
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                ),
+                user: Some(ctx.remote_user.to_string()),
+                env: tool_exec_env(ctx.probed_env),
+                working_dir: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| failed_exec(error.to_string()));
+
+    // The vendor installer exits 0 without reinstalling when the binary already exists.
+    // Probe that file directly: the probed PATH predates the install and may lack ~/.local/bin.
+    if result.exit_code == 0
+        && !probe_as_remote_user(
+            ctx.client,
+            ctx.container_id,
+            ctx.remote_user,
+            r#""$HOME/.local/bin/agy" --version"#,
+            ctx.probed_env,
+        )
+        .await
+        .is_ok_and(|probe| probe.exit_code == 0)
+    {
+        return Some(failed_exec(
+            "~/.local/bin/agy --version fails, and the vendor installer skips an existing binary; delete ~/.local/bin/agy and retry"
+                .to_string(),
+        ));
+    }
+    Some(result)
+}
+
+// ── Gemini API CLI ───────────────────────────────────────────────────────────
+
+const GEMINI_API_INSTALL_SCRIPT: &str =
+    "https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh";
+
+/// The release pin without its leading `v`, or `None` unless every byte is allowed in a semver tag.
+fn gemini_api_pin(version: &str) -> Option<&str> {
+    let pin = strip_v(version);
+    (!pin.is_empty()
+        && pin
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')))
+    .then_some(pin)
+}
+
+async fn is_gemini_api_installed(
+    client: &dyn ContainerBackend,
+    container_id: &str,
+    remote_user: &str,
+    version: &str,
+    probed_env: Option<&ProbedEnv>,
+) -> bool {
+    probe_as_remote_user(
+        client,
+        container_id,
+        remote_user,
+        GEMINI_API_VERSION_PROBE,
+        probed_env,
+    )
+    .await
+    .is_ok_and(|result| {
+        result.exit_code == 0
+            && (version == "latest"
+                || gemini_api_reported_version(&result.stdout)
+                    .is_some_and(|reported| strip_v(&reported) == strip_v(version)))
+    })
+}
+
+/// `--version` is missing from early releases and follows `GEMINI_OUTPUT_FORMAT`, so ask for JSON explicitly; `FORCE_COLOR` would otherwise colorize it.
+const GEMINI_API_VERSION_PROBE: &str = "gemini-api version --output-format=json --color=never";
+
+/// Login-shell startup output can precede the report, so read the last JSON line.
+fn gemini_api_reported_version(stdout: &str) -> Option<String> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with('{'))?;
+    let report: serde_json::Value = serde_json::from_str(line).ok()?;
+    report.get("version")?.as_str().map(str::to_string)
+}
+
+fn strip_v(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
+}
+
+async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecResult> {
+    if is_gemini_api_installed(
+        ctx.client,
+        ctx.container_id,
+        ctx.remote_user,
+        version,
+        ctx.probed_env,
+    )
+    .await
+    {
+        debug!("Gemini API CLI install skipped (already at requested version)");
+        return None;
+    }
+
+    // Always set GEMINI_VERSION so a value inherited from the container env cannot pick the release.
+    let tag = if version == "latest" {
+        "latest".to_string()
+    } else {
+        // Only interpolate characters allowed in a semver tag into the root shell.
+        let Some(pin) = gemini_api_pin(version) else {
+            return Some(failed_exec(format!(
+                "invalid Gemini API CLI version {version:?}"
+            )));
+        };
+        format!("v{pin}")
+    };
+    // Extracting as root keeps the archive's 1001:1001 owner, which `mv` carries into /usr/local/bin.
+    let command = format!(
+        "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash && chown root:root /usr/local/bin/gemini-api"
+    );
+
+    let result = ctx
+        .client
+        .exec_command(
+            ctx.container_id,
+            &ExecOptions {
+                cmd: piped_installer_cmd(&command),
+                user: Some("root".to_string()),
+                env: None,
+                working_dir: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| failed_exec(error.to_string()));
+
+    if result.exit_code == 0
+        && !is_gemini_api_installed(
+            ctx.client,
+            ctx.container_id,
+            ctx.remote_user,
+            version,
+            ctx.probed_env,
+        )
+        .await
+    {
+        return Some(failed_exec(format!(
+            "gemini-api on the login PATH does not run or report version {version} after installing to /usr/local/bin"
+        )));
+    }
+    Some(result)
+}
+
+/// An `ExecResult` for a step that failed before or around the exec, carrying only the reason.
+const fn failed_exec(stderr: String) -> ExecResult {
+    ExecResult {
+        exit_code: -1,
+        stdout: String::new(),
+        stderr,
+    }
+}
+
+/// Run a `curl … | bash` installer so a failed download fails the step.
+fn piped_installer_cmd(command: &str) -> Vec<String> {
+    ["bash", "-o", "pipefail", "-c", command]
+        .map(str::to_string)
+        .to_vec()
+}
+
 // ── npm tool helpers ─────────────────────────────────────────────────────────
 
 const NPM_PREFIX_MARKER: &str = "cella-npm-prefix=";
@@ -644,17 +899,8 @@ pub async fn is_npm_tool_installed(
     version: &str,
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
-    let version_check = client
-        .exec_command(
-            container_id,
-            &ExecOptions {
-                cmd: tool_shell_cmd(probed_env, &format!("{binary_name} --version")),
-                user: Some(remote_user.to_string()),
-                env: tool_exec_env(probed_env),
-                working_dir: None,
-            },
-        )
-        .await;
+    let version_check =
+        probe_native_tool_version(client, container_id, remote_user, binary_name, probed_env).await;
 
     if let Ok(result) = &version_check
         && result.exit_code == 0
@@ -2191,7 +2437,7 @@ fn render_failure_reason(install_result: Option<&ExecResult>, reason: &str) -> S
                 r.stderr.trim(),
             );
             let head = r.stderr.lines().next().unwrap_or("").trim();
-            let head = if head.len() > 200 { &head[..200] } else { head };
+            let head = &head[..head.floor_char_boundary(200)];
             if head.is_empty() {
                 format!("installer exit {} — {reason}", r.exit_code)
             } else {
@@ -2215,7 +2461,7 @@ pub struct InstallSpec<'a> {
 /// setup begins, eliminating apt lock races between parallel branches.
 /// Claude Code (curl-based) runs in parallel with npm-based tools (Codex,
 /// Gemini). Codex and Gemini run sequentially to avoid npm global lock
-/// contention. Nvim and tmux run in parallel with the other branches.
+/// contention. Antigravity CLI, Gemini API CLI, nvim, and tmux each run independently.
 ///
 /// Returns the number of tools that failed to install.
 pub async fn install_tools(
@@ -2260,8 +2506,15 @@ pub async fn install_tools(
 
     let phase = progress.phase("Installing tools...");
 
+    let antigravity_branch = install_antigravity_branch(&ctx, &phase, has(ToolName::Antigravity));
     let claude_branch =
         install_claude_branch(&ctx, &phase, settings, has(ToolName::ClaudeCode), is_alpine);
+    let gemini_api_branch = install_gemini_api_branch(
+        &ctx,
+        &phase,
+        has(ToolName::GeminiApi),
+        &settings.tools.gemini_api.version,
+    );
     let npm_branch = install_npm_branch(
         &ctx,
         &phase,
@@ -2290,9 +2543,16 @@ pub async fn install_tools(
         verify_tmux(client, container_id),
     );
 
-    let (c, n, nv, t) = tokio::join!(claude_branch, npm_branch, nvim_branch, tmux_branch);
+    let (antigravity, claude, gemini_api, npm, nvim, tmux) = tokio::join!(
+        antigravity_branch,
+        claude_branch,
+        gemini_api_branch,
+        npm_branch,
+        nvim_branch,
+        tmux_branch
+    );
     phase.finish();
-    c + n + nv + t
+    antigravity + claude + gemini_api + npm + nvim + tmux
 }
 
 /// Detect the container's package manager and batch-install all system
@@ -2350,6 +2610,19 @@ async fn install_system_packages(
     (is_alpine, node_available)
 }
 
+async fn install_antigravity_branch(
+    ctx: &InstallCtx<'_>,
+    phase: &cella_backend::progress::PhaseHandle,
+    requested: bool,
+) -> usize {
+    if !requested {
+        return 0;
+    }
+    let step = phase.step("Antigravity CLI");
+    let result = install_antigravity(ctx).await;
+    usize::from(!verified_install_step(ctx, "agy", result, step).await)
+}
+
 async fn install_claude_branch(
     ctx: &InstallCtx<'_>,
     phase: &cella_backend::progress::PhaseHandle,
@@ -2371,6 +2644,20 @@ async fn install_claude_branch(
     )
     .await;
     usize::from(!verified_install_step(ctx, "claude", result, step).await)
+}
+
+async fn install_gemini_api_branch(
+    ctx: &InstallCtx<'_>,
+    phase: &cella_backend::progress::PhaseHandle,
+    requested: bool,
+    version: &str,
+) -> usize {
+    if !requested {
+        return 0;
+    }
+    let step = phase.step("Gemini API CLI");
+    let result = install_gemini_api(ctx, version).await;
+    usize::from(!verified_install_step(ctx, "gemini-api", result, step).await)
 }
 
 fn npm_install_env(probed_env: Option<&ProbedEnv>, setup: &NpmPrefixSetup) -> ProbedEnv {
@@ -2635,19 +2922,45 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_all_has_five_entries() {
-        assert_eq!(ToolName::ALL.len(), 5);
+    fn tool_name_all_has_seven_entries() {
+        assert_eq!(ToolName::ALL.len(), 7);
     }
 
     #[test]
     fn tool_name_display() {
+        assert_eq!(ToolName::Antigravity.to_string(), "Antigravity CLI");
         assert_eq!(ToolName::ClaudeCode.to_string(), "Claude Code");
+        assert_eq!(ToolName::GeminiApi.to_string(), "Gemini API CLI");
         assert_eq!(ToolName::Nvim.to_string(), "nvim");
     }
 
     #[test]
     fn tool_name_binary_name_claude_maps_to_claude() {
         assert_eq!(ToolName::ClaudeCode.binary_name(), "claude");
+    }
+
+    #[test]
+    fn tool_name_antigravity_maps_to_agy() {
+        assert_eq!(
+            ToolName::from_config_name("antigravity"),
+            Some(ToolName::Antigravity)
+        );
+        assert_eq!(
+            ToolName::from_binary_name("agy"),
+            Some(ToolName::Antigravity)
+        );
+    }
+
+    #[test]
+    fn tool_name_gemini_api_mappings() {
+        assert_eq!(
+            ToolName::from_config_name("gemini-api"),
+            Some(ToolName::GeminiApi)
+        );
+        assert_eq!(
+            ToolName::from_binary_name("gemini-api"),
+            Some(ToolName::GeminiApi)
+        );
     }
 
     #[test]
@@ -3848,6 +4161,306 @@ exit 1
         assert_eq!(calls[0].user.as_deref(), Some("vscode"));
     }
 
+    fn test_ctx<'a>(backend: &'a MockBackend, probed_env: Option<&'a ProbedEnv>) -> InstallCtx<'a> {
+        InstallCtx {
+            client: backend,
+            container_id: "test-container",
+            remote_user: "vscode",
+            shell: "bash",
+            probed_env,
+            fallback_bin_dir: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_runs_native_installer_as_remote_user() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0)), Ok(ok_exit(0))]);
+        let env = ProbedEnv::from([
+            ("PATH".to_string(), "/opt/tools/bin:/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/vscode".to_string()),
+        ]);
+        let ctx = test_ctx(&backend, Some(&env));
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_eq!(result.exit_code, 0);
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].cmd, ["sh", "-c", "agy --version"]);
+        assert_eq!(calls[0].user.as_deref(), Some("vscode"));
+        assert_eq!(
+            calls[1].cmd,
+            [
+                "bash",
+                "-o",
+                "pipefail",
+                "-c",
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            ]
+        );
+        assert_eq!(calls[1].user.as_deref(), Some("vscode"));
+        assert_eq!(
+            calls[1].env,
+            Some(vec![
+                "PATH=/opt/tools/bin:/usr/bin".to_string(),
+                "HOME=/home/vscode".to_string()
+            ])
+        );
+        assert_eq!(
+            calls[2].cmd,
+            ["sh", "-c", r#""$HOME/.local/bin/agy" --version"#]
+        );
+        assert_eq!(calls[2].user.as_deref(), Some("vscode"));
+        assert_eq!(calls[2].env, calls[1].env);
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_fails_when_the_installer_kept_a_broken_agy() {
+        let backend = MockBackend::new(vec![
+            Ok(fail_exit(126, "agy: cannot execute binary file")),
+            Ok(ok_stdout(
+                0,
+                "Notice: 'agy' is already installed at /home/vscode/.local/bin/agy.\n",
+            )),
+            Ok(fail_exit(126, "agy: cannot execute binary file")),
+        ]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_ne!(result.exit_code, 0);
+        assert!(
+            result.stderr.contains("delete ~/.local/bin/agy")
+                && result.stderr.contains("installer skips an existing binary"),
+            "{}",
+            result.stderr
+        );
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2].cmd,
+            ["sh", "-l", "-c", r#""$HOME/.local/bin/agy" --version"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_reports_a_failed_installer_without_reprobing() {
+        let stderr = "curl: (22) The requested URL returned error: 503";
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(fail_exit(22, stderr))]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_eq!(result.exit_code, 22);
+        assert_eq!(result.stderr, stderr);
+        assert_eq!(backend.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_skips_when_installed() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(0))]);
+        let ctx = test_ctx(&backend, None);
+
+        assert!(install_antigravity(&ctx).await.is_none());
+        assert_eq!(backend.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_runs_vendor_installer_as_root() {
+        for (version, probe, tag, wire, reprobe) in [
+            (
+                "latest",
+                ok_exit(127),
+                "latest",
+                Some(
+                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash && chown root:root /usr/local/bin/gemini-api",
+                ),
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
+            ),
+            (
+                "0.5.1",
+                ok_stdout(0, GEMINI_API_0_5_10_JSON),
+                "v0.5.1",
+                None,
+                ok_stdout(0, GEMINI_API_0_5_1_JSON),
+            ),
+            (
+                "0.7.0",
+                ok_exit(127),
+                "v0.7.0",
+                Some(
+                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash && chown root:root /usr/local/bin/gemini-api",
+                ),
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
+            ),
+            (
+                "v0.7.0",
+                ok_exit(127),
+                "v0.7.0",
+                None,
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
+            ),
+        ] {
+            let backend = MockBackend::new(vec![Ok(probe), Ok(ok_exit(0)), Ok(reprobe)]);
+            let ctx = test_ctx(&backend, None);
+
+            let result = install_gemini_api(&ctx, version)
+                .await
+                .expect("installer should run");
+
+            assert_eq!(result.exit_code, 0, "{version}");
+            let calls = backend.calls();
+            assert_eq!(calls.len(), 3, "{version}");
+            let probe_cmd = [
+                "sh",
+                "-l",
+                "-c",
+                "gemini-api version --output-format=json --color=never",
+            ];
+            assert_eq!(calls[0].cmd, probe_cmd);
+            assert_eq!(calls[0].user.as_deref(), Some("vscode"));
+            let command = format!(
+                "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash && chown root:root /usr/local/bin/gemini-api"
+            );
+            assert_eq!(
+                calls[1].cmd,
+                ["bash", "-o", "pipefail", "-c", command.as_str()],
+                "{version}"
+            );
+            if let Some(wire) = wire {
+                assert_eq!(calls[1].cmd[4], wire, "{version}");
+            }
+            assert_eq!(calls[1].user.as_deref(), Some("root"));
+            assert_eq!(calls[1].env, None);
+            assert_eq!(calls[2].cmd, probe_cmd);
+            assert_eq!(calls[2].user.as_deref(), Some("vscode"));
+        }
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_fails_when_latest_does_not_run_afterwards() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0)), Ok(ok_exit(127))]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_gemini_api(&ctx, "latest")
+            .await
+            .expect("installer should run");
+
+        assert_ne!(result.exit_code, 0);
+        assert!(result.stderr.contains("does not run"), "{}", result.stderr);
+        assert_eq!(backend.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_fails_when_the_pin_is_not_what_resolves_afterwards() {
+        let backend = MockBackend::new(vec![
+            Ok(ok_stdout(0, GEMINI_API_0_5_0_JSON)),
+            Ok(ok_exit(0)),
+            Ok(ok_stdout(0, GEMINI_API_0_5_0_JSON)),
+        ]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_gemini_api(&ctx, "0.7.0")
+            .await
+            .expect("installer should run");
+
+        assert_ne!(result.exit_code, 0);
+        assert!(result.stderr.contains("0.7.0"), "{}", result.stderr);
+        assert_eq!(backend.calls().len(), 3);
+    }
+
+    /// `gemini-api version --output-format=json` as v0.5.0 and v0.7.0 print it.
+    const GEMINI_API_0_5_0_JSON: &str =
+        "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.0\"}\n";
+    const GEMINI_API_0_7_0_JSON: &str =
+        "{\"build_time\":\"2026-12-09T05:40:08Z\",\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n";
+    /// The v0.5.0 output with only the version changed, for near-miss pins.
+    const GEMINI_API_0_5_1_JSON: &str =
+        "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.1\"}\n";
+    const GEMINI_API_0_5_10_JSON: &str = "{\"build_time\":\"2026-11-20T00:48:16Z\",\"name\":\"gemini-api\",\"version\":\"0.5.10\"}\n";
+
+    #[tokio::test]
+    async fn gemini_api_version_probe_compares_the_json_version_exactly() {
+        for (version, exit_code, stdout, installed) in [
+            ("0.5.1", 0, GEMINI_API_0_5_10_JSON, false),
+            ("0.5.1", 0, GEMINI_API_0_5_1_JSON, true),
+            ("0.7.0", 0, GEMINI_API_0_7_0_JSON, true),
+            ("v0.7.0", 0, GEMINI_API_0_7_0_JSON, true),
+            (
+                "0.7.0",
+                0,
+                "{\"name\":\"gemini-api\",\"version\":\"v0.7.0\"}\n",
+                true,
+            ),
+            (
+                "0.7.0",
+                0,
+                "Welcome to the dev container\n{\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n",
+                true,
+            ),
+            (
+                "0.7.0",
+                0,
+                "{\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n{\"name\":\"gemini-api\",\"version\":\"0.5.0\"}\n",
+                false,
+            ),
+            (
+                "0.7.0",
+                0,
+                "{\"build_time\":\"2026-12-09T05:40:08Z\",\"name\":\"gemini-api\"}\n",
+                false,
+            ),
+            (
+                "0.7.0",
+                0,
+                "gemini-api 0.7.0\nBuilt: 2026-12-09T05:40:08Z\n",
+                false,
+            ),
+            ("0.7.0", 2, GEMINI_API_0_7_0_JSON, false),
+            ("latest", 0, "", true),
+            ("latest", 1, GEMINI_API_0_7_0_JSON, false),
+        ] {
+            let backend = MockBackend::new(vec![Ok(ok_stdout(exit_code, stdout))]);
+
+            assert_eq!(
+                is_gemini_api_installed(&backend, "test-container", "vscode", version, None).await,
+                installed,
+                "pin {version}, exit {exit_code}, stdout {stdout:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_skips_when_requested_version_is_installed() {
+        for version in ["latest", "0.7.0", "v0.7.0"] {
+            let backend = MockBackend::new(vec![Ok(ok_stdout(0, GEMINI_API_0_7_0_JSON))]);
+            let ctx = test_ctx(&backend, None);
+
+            assert!(
+                install_gemini_api(&ctx, version).await.is_none(),
+                "{version}"
+            );
+            assert_eq!(backend.calls().len(), 1, "{version}");
+        }
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_rejects_invalid_tag_before_root_exec() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(127))]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_gemini_api(&ctx, "0.7.0 invalid").await.unwrap();
+        assert_ne!(result.exit_code, 0);
+        assert!(result.stderr.contains("invalid Gemini API CLI version"));
+        assert_eq!(backend.calls().len(), 1);
+    }
+
     #[tokio::test]
     async fn npm_tool_probe_accepts_latest_and_pinned_versions() {
         let latest_backend = MockBackend::new(vec![Ok(ok_stdout(0, "0.99.0\n"))]);
@@ -4490,6 +5103,22 @@ exit 1
     //   1. `<shell> -lc "command -v <binary>"` (must match cella exec wrap)
     //   2. an alias/function-bypassing `-lc` probe if 1 answers a non-path
     //   3. the same pair under `-lic` if no executable was found under `-lc`
+
+    #[test]
+    fn render_failure_reason_truncates_stderr_on_a_char_boundary() {
+        for (stderr, head) in [
+            // `é` spans bytes 199 and 200, so a cut at byte 200 would split it.
+            (format!("{}é tail\n", "a".repeat(199)), "a".repeat(199)),
+            (format!("{}bc\n", "a".repeat(200)), "a".repeat(200)),
+            ("a".repeat(200), "a".repeat(200)),
+        ] {
+            assert_eq!(
+                render_failure_reason(Some(&fail_exit(1, &stderr)), "installer exited non-zero"),
+                format!("installer exit 1: {head} — installer exited non-zero"),
+                "{stderr:?}"
+            );
+        }
+    }
 
     fn ok_stdout(code: i64, stdout: &str) -> ExecResult {
         ExecResult {

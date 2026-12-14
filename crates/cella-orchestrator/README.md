@@ -59,7 +59,7 @@ Re-exported from other crates (backward compatibility):
 | `lifecycle` | cella-backend | Lifecycle phase management: resolution, execution, and content tracking |
 | `progress` | cella-backend | Channel-based progress reporting (`ProgressSender`, `ProgressEvent`, handle types) |
 | `uid_image` | cella-backend | Build-time UID remap layer (`Dockerfile.uid-remap`) |
-| `tool_install` | cella-tool-install | AI coding tool installation (Claude Code, Codex, Gemini CLI) |
+| `tool_install` | cella-tool-install | Installation of Antigravity CLI, Claude Code, Codex, Gemini CLI, Gemini API CLI, Neovim, and tmux |
 | `ssh_proxy_client` | cella-daemon-client | SSH proxy client for tunneled connections |
 
 ## Crate Dependencies

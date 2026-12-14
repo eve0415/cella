@@ -59,10 +59,13 @@ Install AI coding tools into running containers and forward their host config au
 ```sh
 cella install claude-code    # install Claude Code (mounts ~/.claude/)
 cella install codex          # install Codex CLI (mounts ~/.codex/)
+cella install antigravity gemini-api  # install Antigravity CLI and Gemini API CLI
 cella install --all          # install everything
 ```
 
 AI provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) are read live from the host on every `exec` or `shell` -- never baked into the image. Control which providers are forwarded in [cella.toml](configuration.md).
+
+Antigravity CLI shares `~/.gemini/` with Gemini CLI; see [`[tools.antigravity]`](configuration.md#toolsantigravity) for login options.
 
 ### Port forwarding
 

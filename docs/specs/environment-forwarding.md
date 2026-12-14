@@ -26,7 +26,7 @@ flowchart TB
         gh_cli["gh CLI auth"]
         claude_dir["~/.claude/"]
         codex_dir["~/.codex/"]
-        gemini_dir["~/.gemini/"]
+        gemini_dir["~/.gemini/<br/>Gemini CLI + Antigravity CLI"]
         tmux_cfg["~/.tmux.conf"]
         nvim_cfg["nvim config"]
         ca_bundle["CA trust store"]
@@ -324,6 +324,8 @@ When [credential protection](credential-protection.md) is active, phantom tokens
 | Cohere | `COHERE_API_KEY` |
 | TypeSafe | `TYPESAFE_API_KEY` |
 
+Gemini CLI, Antigravity CLI in API-key mode, and Gemini API CLI all use `GEMINI_API_KEY` via the `gemini` provider.
+
 A key is forwarded when all of:
 
 1. The provider is enabled via `credentials.ai.enabled` (global toggle) AND `credentials.ai.<provider_id>` (per-provider toggle, defaults to `true`)
@@ -339,7 +341,9 @@ Host configuration directories for AI coding tools are bind-mounted into the con
 | Claude Code | `~/.claude/` | `~/.claude/` | Settings, plugins, project memory |
 | Claude Code | `~/.claude.json` | `~/.claude.json` | Global config file |
 | OpenAI Codex | `~/.codex/` | `~/.codex/` | Codex CLI config |
-| Google Gemini | `~/.gemini/` | `~/.gemini/` | Gemini CLI config |
+| Gemini CLI and Antigravity CLI | `~/.gemini/` | `~/.gemini/` | One shared config mount controlled by `[tools.gemini] forward_config` |
+
+The shared mount includes Antigravity's settings and updater state. Gemini API CLI receives its key through environment forwarding and keeps its config in the container.
 
 Plugin manifest paths are rewritten during forwarding to reflect the container-side home directory (e.g., `/Users/alice/.claude/plugins/...` becomes `/home/vscode/.claude/plugins/...`).
 
@@ -549,7 +553,7 @@ Environment forwarding follows a **never-fails** principle: `prepare_env_forward
 | CA bundle detection fails | Skip CA injection |
 | SSH config files absent | Skip (common in CI) |
 | Global gitignore absent | Skip |
-| Claude/Codex/Gemini config dir absent | Skip bind-mount |
+| Claude Code, Codex, or shared Gemini CLI and Antigravity CLI config dir absent at mount resolution | Skip bind-mount |
 | tmux/nvim config absent | Skip bind-mount |
 | Phase 2 file upload fails | Log warning, continue with remaining uploads |
 | Phase 2 git config command fails | Log warning, continue with remaining commands |

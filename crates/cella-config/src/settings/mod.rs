@@ -1,9 +1,11 @@
 mod ai_credentials;
+mod antigravity;
 mod claude_code;
 mod clipboard;
 mod codex;
 mod credentials;
 mod gemini;
+mod gemini_api;
 pub mod network;
 mod nvim;
 mod shell;
@@ -11,11 +13,13 @@ mod tmux;
 mod tools;
 
 pub use ai_credentials::AiCredentials;
+pub use antigravity::Antigravity;
 pub use claude_code::ClaudeCode;
 pub use clipboard::Clipboard;
 pub use codex::{Codex, CodexDatabase};
 pub use credentials::{Credentials, CustomCredentialProvider};
 pub use gemini::Gemini;
+pub use gemini_api::GeminiApi;
 pub use network::Network;
 pub use nvim::Nvim;
 pub use shell::Shell;

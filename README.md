@@ -16,7 +16,7 @@ A terminal-native devcontainer CLI. Built for agents.
 
 **The spec is great. The tooling isn't.** The [Dev Container specification](https://containers.dev/) ([spec](https://github.com/devcontainers/spec)) has become a de facto standard — adopted by VS Code, JetBrains, GitHub Codespaces, CodeSandbox, and others. But the spec defines features like `forwardPorts` and `portsAttributes` that the [reference CLI](https://github.com/devcontainers/cli) simply doesn't implement. SSH agent forwarding, credential forwarding, port forwarding, and BROWSER interception all require the [VS Code Dev Containers extension](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-containers) (which runs vscode-server inside the container) to work. The CLI is a CI build tool, not a general-purpose devcontainer runtime.
 
-**Agents are the first developers now.** AI coding agents — Claude Code, Codex, Gemini CLI — are terminal-based. They're the primary developers on many projects today. Dev containers should integrate with the terminal, not require a GUI editor. Use your own tools — Ghostty, WezTerm, Windows Terminal, tmux, Neovim — or just let the agent work headless.
+**Agents are the first developers now.** AI coding agents — Claude Code, Codex, Gemini CLI, Antigravity CLI — are terminal-based. They're the primary developers on many projects today. Dev containers should integrate with the terminal, not require a GUI editor. Use your own tools — Ghostty, WezTerm, Windows Terminal, tmux, Neovim — or just let the agent work headless.
 
 **VS Code is becoming Copilot-first.** Every update pushes Copilot deeper — the sidebar opens on every new directory, features compete for attention with AI integrations. If you're not using Copilot, you're paying the overhead anyway. Dev containers shouldn't require VS Code for basic functionality like port forwarding.
 
@@ -120,7 +120,8 @@ The [Dev Container specification](https://containers.dev/) ([spec repo](https://
 - [x] SSH agent forwarding (Docker Desktop, OrbStack, Colima, Linux)
 - [x] Git config forwarding
 - [x] gh CLI credential forwarding (auto-on)
-- [x] AI agent config forwarding (Claude Code, Codex, Gemini CLI)
+- [x] AI agent config forwarding (Claude Code, Codex, Gemini CLI, Antigravity CLI)
+- [x] On-demand and eager installation of AI tools, including Gemini API CLI
 - [x] AI provider API key forwarding (read live from the host on every exec/shell — never baked into the container)
 - [x] Environment variable forwarding (remoteEnv, containerEnv)
 - [x] User environment probing

@@ -10,6 +10,7 @@ cella-backend.workspace = true
 cella-config.workspace = true
 cella-env.workspace = true
 cella-protocol.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

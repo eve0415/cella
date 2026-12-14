@@ -6,12 +6,12 @@ Part of the [cella](../../README.md) workspace.
 
 ## Overview
 
-cella-tool-install centralizes the install, version-check, and config-mount logic for all supported dev container tools (Claude Code, Codex, Gemini CLI, nvim, tmux). Both `cella up` and `cella install` delegate here so every tool follows the same idempotency, verification, and error-handling patterns.
+cella-tool-install centralizes installation, version checks, and config mounts for Antigravity CLI, Claude Code, Codex, Gemini CLI, Gemini API CLI, nvim, and tmux. Both `cella up` and `cella install` delegate to this crate.
 
 Each tool installer:
 1. Checks if the requested version is already present (short-circuits when it is)
 2. Ensures prerequisites (Node.js/npm for npm-based tools, bubblewrap for Codex where the container can run it, Alpine native deps for Claude Code)
-3. Runs the installer (curl-based for Claude Code, `npm install -g` for Codex/Gemini, GitHub release download for nvim, system package manager for tmux)
+3. Runs the installer (vendor scripts for Antigravity CLI, Claude Code, and Gemini API CLI, `npm install -g` for Codex and Gemini CLI, a GitHub release download for nvim, or the system package manager for tmux)
 4. Verifies the binary is callable via the same login-shell wrap `cella exec` uses
 5. Symlinks into `/usr/local/bin` when the binary is installed somewhere outside the login-shell PATH
 
@@ -29,15 +29,15 @@ Installers return `Option<ExecResult>` -- `None` when the idempotency guard shor
 
 ### Key Types
 
-- `ToolName` -- enum of installable tools (`ClaudeCode`, `Codex`, `Gemini`, `Nvim`, `Tmux`) with config-name, binary-name, and display-name mappings
+- `ToolName` -- enum of installable tools (`Antigravity`, `ClaudeCode`, `Codex`, `Gemini`, `GeminiApi`, `Nvim`, `Tmux`) with config-name, binary-name, and display-name mappings
 - `InstallSpec` -- bundles settings, tool list, and probed environment for `install_tools`
 - `VerifyOutcome` -- result of checking whether a tool binary is callable (`Reachable`, `InstalledElsewhere`, `NotInstalled`, `ProbeError`)
 - `MountSpec` -- bind/tmpfs mount specifications for tool config forwarding (from cella-backend)
 
 ### Key Functions
 
-- `install_tools()` -- top-level orchestrator. Runs Claude Code (curl) in parallel with npm tools (sequential to avoid lock contention), nvim, and tmux
-- `build_tool_config_mount_specs()` -- produces bind/tmpfs mounts for forwarding host tool configs (~/.claude, ~/.codex, ~/.gemini, ~/.config/nvim, ~/.tmux.conf) into the container
+- `install_tools()` -- runs Antigravity CLI, Claude Code, Gemini API CLI, nvim, and tmux independently. Codex and Gemini CLI run sequentially in the npm branch to avoid lock contention
+- `build_tool_config_mount_specs()` -- builds mounts for host tool configs, including the single `~/.gemini/` mount that Gemini CLI and Antigravity CLI share
 - `ensure_tool_config_paths()` -- pre-creates missing config files/dirs on the host so mount specs can detect them
 - `setup_plugin_manifests()` -- populates the tmpfs-backed plugin directory with symlinks and path-rewritten manifest JSONs
 - `tool_config_env_vars()` -- create-time env *pins*: values the agent protocol depends on and a user must not override, currently the container plugin directory, the host home, and the container/host workspace pair used to translate `projectPath`

@@ -61,7 +61,7 @@ This is the main entry point. It detects the runtime, probes the host environmen
 | `user_env_probe` | Host environment variable probing for `userEnvProbe` spec support |
 | `claude_code` | Claude Code config detection, path rewriting, and container injection |
 | `codex` | OpenAI Codex CLI host detection and container path helpers |
-| `gemini` | Google Gemini CLI host detection and container path helpers |
+| `gemini` | Host detection and container path helpers for the config shared by Gemini CLI and Antigravity CLI |
 | `nvim` | Neovim config directory detection and mount preparation |
 | `tmux` | tmux config detection, mount preparation, and install command generation |
 | `ai_keys` | AI provider API-key forwarding — reads known provider env vars live on every `exec`/`shell` (never baked into the container at creation time) |
