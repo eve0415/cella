@@ -103,9 +103,6 @@ jobs:
     strategy:
       matrix:
         include:
-          - target: x86_64-apple-darwin
-            runner: macos-26-intel
-
           - target: aarch64-apple-darwin
             runner: macos-26
 
@@ -216,7 +213,6 @@ jobs:
           cd release
 
           SHA_MACOS_ARM=$(sha256sum "cella-v${VERSION}-aarch64-apple-darwin.tar.gz" | cut -d' ' -f1)
-          SHA_MACOS_INTEL=$(sha256sum "cella-v${VERSION}-x86_64-apple-darwin.tar.gz" | cut -d' ' -f1)
           SHA_LINUX_ARM=$(sha256sum "cella-v${VERSION}-aarch64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)
           SHA_LINUX_INTEL=$(sha256sum "cella-v${VERSION}-x86_64-unknown-linux-musl.tar.gz" | cut -d' ' -f1)
 
@@ -226,7 +222,6 @@ jobs:
           mkdir -p tap/Formula
           sed -e "s/VERSION/${VERSION}/g" \
               -e "s/SHA256_MACOS_ARM/${SHA_MACOS_ARM}/g" \
-              -e "s/SHA256_MACOS_INTEL/${SHA_MACOS_INTEL}/g" \
               -e "s/SHA256_LINUX_ARM/${SHA_LINUX_ARM}/g" \
               -e "s/SHA256_LINUX_INTEL/${SHA_LINUX_INTEL}/g" \
               .github/formula/cella.rb.tmpl > tap/Formula/cella.rb
