@@ -709,11 +709,16 @@ async fn is_gemini_api_installed(
     })
 }
 
-/// `--version` is missing from early releases and follows `GEMINI_OUTPUT_FORMAT`, so ask for JSON explicitly.
-const GEMINI_API_VERSION_PROBE: &str = "gemini-api version --output-format=json";
+/// `--version` is missing from early releases and follows `GEMINI_OUTPUT_FORMAT`, so ask for JSON explicitly; `FORCE_COLOR` would otherwise colorize it.
+const GEMINI_API_VERSION_PROBE: &str = "gemini-api version --output-format=json --color=never";
 
+/// Login-shell startup output can precede the report, so read the last JSON line.
 fn gemini_api_reported_version(stdout: &str) -> Option<String> {
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| line.starts_with('{'))?;
+    let report: serde_json::Value = serde_json::from_str(line).ok()?;
     report.get("version")?.as_str().map(str::to_string)
 }
 
@@ -4317,7 +4322,12 @@ exit 1
             assert_eq!(calls.len(), expected_calls, "{version}");
             assert_eq!(
                 calls[0].cmd,
-                ["sh", "-l", "-c", "gemini-api version --output-format=json"]
+                [
+                    "sh",
+                    "-l",
+                    "-c",
+                    "gemini-api version --output-format=json --color=never"
+                ]
             );
             assert_eq!(calls[0].user.as_deref(), Some("vscode"));
             let command = format!(
@@ -4336,7 +4346,12 @@ exit 1
             if expected_calls == 3 {
                 assert_eq!(
                     calls[2].cmd,
-                    ["sh", "-l", "-c", "gemini-api version --output-format=json"]
+                    [
+                        "sh",
+                        "-l",
+                        "-c",
+                        "gemini-api version --output-format=json --color=never"
+                    ]
                 );
                 assert_eq!(calls[2].user.as_deref(), Some("vscode"));
             }
@@ -4383,6 +4398,18 @@ exit 1
                 0,
                 "{\"name\":\"gemini-api\",\"version\":\"v0.7.0\"}\n",
                 true,
+            ),
+            (
+                "0.7.0",
+                0,
+                "Welcome to the dev container\n{\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n",
+                true,
+            ),
+            (
+                "0.7.0",
+                0,
+                "{\"name\":\"gemini-api\",\"version\":\"0.7.0\"}\n{\"name\":\"gemini-api\",\"version\":\"0.5.0\"}\n",
+                false,
             ),
             (
                 "0.7.0",

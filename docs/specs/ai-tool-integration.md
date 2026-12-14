@@ -96,7 +96,7 @@ Installers with version probes check the installed version before running:
 - **Antigravity CLI** skips installation when `agy --version` exits 0 as the remote user.
 - **Claude Code**: `claude --version` -- if the output contains the pinned version (or any version when `"latest"` / `"stable"` is requested), installation is skipped.
 - **Codex / Gemini**: `<binary> --version` -- same logic as Claude Code.
-- **Gemini API CLI** runs `gemini-api version --output-format=json` as the remote user. For `"latest"`, any exit 0 skips installation. For a pin, the `version` field of the JSON output must exactly match the pin, after removing an optional leading `v` from both. The probe avoids `--version` because `v0.3.0` rejects that flag and later releases print it as JSON when `GEMINI_OUTPUT_FORMAT=json` is set.
+- **Gemini API CLI** runs `gemini-api version --output-format=json --color=never` as the remote user. For `"latest"`, any exit 0 skips installation. For a pin, the `version` field of the last JSON line of output must exactly match the pin, after removing an optional leading `v` from both. Reading the last JSON line skips login-shell startup output, and `--color=never` keeps `FORCE_COLOR` from wrapping the JSON in escape codes. The probe avoids `--version` because `v0.3.0` rejects that flag and later releases print it as JSON when `GEMINI_OUTPUT_FORMAT=json` is set.
 - **Neovim**: Separate install path (no pre-check against version output; always installs).
 - **tmux**: `which tmux` -- installed if the binary exists on PATH.
 
