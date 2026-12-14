@@ -25,6 +25,16 @@ case "$ARCH" in
     ;;
 esac
 
+if [ "$TARGET_OS" = "apple-darwin" ] && [ "$TARGET_ARCH" = "x86_64" ]; then
+  # A shell running under Rosetta reports x86_64 on Apple Silicon.
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+    TARGET_ARCH="aarch64"
+  else
+    echo "Error: Intel Macs are no longer supported. The last release for Intel Macs is v0.10.3." >&2
+    exit 1
+  fi
+fi
+
 TARGET="${TARGET_ARCH}-${TARGET_OS}"
 
 # Version: use CELLA_VERSION env var or fetch latest release
