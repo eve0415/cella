@@ -23,7 +23,7 @@ Parses all devcontainer.json properties defined in the [Dev Container specificat
 - `DevContainer` — generated struct representing a fully parsed devcontainer.json (via `schema` module)
 - `CellaSettings` — cella-specific TOML configuration (`~/.cella/config.toml`, `.devcontainer/cella.toml`)
 - `Settings` — top-level settings struct with tool-specific config
-- `ClaudeCode`, `Codex`, `Gemini` — AI agent tool configuration
+- `Antigravity`, `ClaudeCode`, `Codex`, `Gemini`, `GeminiApi` — AI tool configuration
 - `Tools` — tool detection and forwarding configuration
 - `Credentials` — credential forwarding options
 
@@ -44,10 +44,12 @@ Parses all devcontainer.json properties defined in the [Dev Container specificat
 | `devcontainer/diagnostic` | Source-positioned error diagnostics via miette |
 | `devcontainer/span` | Byte offset tracking for mapping errors back to source locations |
 | `settings/ai_credentials` | AI provider credential forwarding toggles |
+| `settings/antigravity` | Empty Antigravity CLI settings table |
 | `settings/claude_code` | Claude Code agent configuration |
 | `settings/codex` | Codex agent configuration |
 | `settings/credentials` | Top-level credential forwarding options (gh, gpg, ssh, ai) |
-| `settings/gemini` | Gemini agent configuration |
+| `settings/gemini` | Gemini CLI version and shared Gemini CLI and Antigravity CLI config forwarding |
+| `settings/gemini_api` | Gemini API CLI version selection |
 | `settings/network` | Network settings (proxy, DNS) |
 | `settings/nvim` | Neovim forwarding configuration |
 | `settings/shell` | Shell configuration and detection settings |

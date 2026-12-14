@@ -268,12 +268,16 @@ Controls tool installation and host config forwarding. Tools are not installed b
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `install` | `string[]` | `[]` | Tools to install during `cella up`. Valid: `"claude-code"`, `"codex"`, `"gemini"`, `"nvim"`, `"tmux"` |
+| `install` | `string[]` | `[]` | Tools to install during `cella up`. Valid values are `"antigravity"`, `"claude-code"`, `"codex"`, `"gemini"`, `"gemini-api"`, `"nvim"`, and `"tmux"` |
 
 ```toml
 [tools]
 install = ["claude-code", "nvim"]
 ```
+
+#### `[tools.antigravity]`
+
+Antigravity has no `version` field because the CLI updates itself. The table is empty, and `[tools.gemini] forward_config` controls the shared `~/.gemini/` mount.
 
 #### `[tools.claude-code]`
 
@@ -294,8 +298,14 @@ install = ["claude-code", "nvim"]
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `forward_config` | `bool` | `true` | Bind-mount host config (`~/.gemini/`) into the container |
+| `forward_config` | `bool` | `true` | Bind-mount `~/.gemini/` into the container for Gemini CLI and Antigravity CLI |
 | `version` | `string` | `"latest"` | `"latest"` or a pinned version |
+
+#### `[tools.gemini-api]`
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `version` | `string` | `"latest"` | `"latest"` or a release pin at or above `v0.3.0`, with an optional leading `v` |
 
 #### `[tools.nvim]`
 
@@ -438,7 +448,7 @@ Summary of the complete `CellaConfig` structure:
 | `credentials.ai` | `enabled`, `<provider_id>` | `enabled=true`, all providers `true` | Flat map via `#[serde(flatten)]` |
 | `credentials.providers` | `name`, `env`, `domains`, `header`, `prefix` | `[]` | Custom provider array |
 | `tools` | `install` | `[]` | Eager install list |
-| `tools.<name>` | `forward_config`, `version`, `config_path` | Varies per tool | claude-code, codex, gemini, nvim, tmux |
+| `tools.<name>` | Varies per tool | Varies per tool | antigravity, claude-code, codex, gemini, gemini-api, nvim, tmux |
 | `network` | `mode`, `proxy`, `rules` | `mode=None`, `proxy.enabled=true`, `rules=[]` | See [network-proxy.md](../guides/network-proxy.md) |
 | `shell` | `preferred` | `[]` | Replacement merge semantics |
 | `cli` | `verbose`, `output`, `pull`, `skip_checksum`, `no_network_rules` | All `false`/defaults | Persisted CLI flag defaults |

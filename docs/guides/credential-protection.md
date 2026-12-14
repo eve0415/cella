@@ -45,6 +45,8 @@ These 13 providers work out of the box. Each one activates automatically when th
 
 *GitHub credentials are resolved via `gh auth token`, not by reading `GH_TOKEN` directly. You need `gh auth login` on your host.
 
+The Gemini provider serves Gemini CLI, Antigravity CLI in API-key mode, and Gemini API CLI. Credential protection cannot carry the WebSocket connections used by `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`.
+
 ## Custom providers
 
 For internal APIs or providers not in the built-in list, add a `[[credentials.providers]]` entry:

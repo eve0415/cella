@@ -164,6 +164,8 @@ flowchart LR
 
 †The GitHub provider resolves credentials via `gh auth token -h <hostname>` subprocess invocation, not by reading `GH_TOKEN` directly. `GH_TOKEN` is used only as the phantom token injection target (the env var name set inside the container).
 
+The `gemini` provider serves Gemini CLI, Antigravity CLI in API-key mode, and Gemini API CLI.
+
 **GitHub special-casing:** The GitHub provider uses `gh auth token -h <hostname>` for credential resolution instead of reading an env var directly. This supports GitHub Enterprise multi-host configurations and respects the user's `gh` CLI authentication state. The GitHub provider is gated on `credentials.gh` (default: `true`) and `gh auth status` succeeding at container startup.
 
 **Provider gating logic:**
@@ -769,7 +771,7 @@ Credential domains are routed through the agent's MITM proxy. The proxy spec (se
 **Known limitations of the MITM approach:**
 - **ECH (Encrypted Client Hello)** — future TLS extension that encrypts the SNI field, preventing domain-based routing decisions. When ECH is widely deployed, the MITM proxy will need alternative routing (e.g. DNS-based).
 - **Certificate pinning** — tools that pin certificates (e.g. some `curl` builds, mobile SDKs) will reject the MITM certificate. This is expected and acceptable — those tools cannot use credential protection.
-- **Non-HTTP protocols** — the MITM proxy only handles HTTP/1.1 over TLS. gRPC, WebSocket, and other protocols over the same domains are not intercepted.
+- **Protocol upgrades** — the credential tunnel forwards HTTP requests and responses and strips upgrade headers. This prevents WebSocket sessions for `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`.
 
 ### Request Hardening
 

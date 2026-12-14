@@ -196,11 +196,11 @@ See [Credential Protection](credential-protection.md) for the complete threat mo
 | `cella-config` | 2 | Configuration loading and merging. Handles devcontainer.json parsing (with JSON Schema validation via generated types), cella.toml loading, three-layer config merge, and variable substitution. Also manages settings for credentials, tools, network, shell, and CLI preferences. |
 | `cella-features` | 2 | OCI devcontainer feature resolution. Fetches features from OCI registries, resolves feature dependencies and ordering, generates Dockerfile `RUN` layers, merges feature configuration, and caches OCI artifacts locally with a 24-hour TTL. |
 | `cella-git` | 2 | Git operations via gix. Handles worktree create/list/remove, branch state detection (new/local/remote), content hashing for cache invalidation, lock file handling with exponential backoff retry on contention, and branch name sanitization for container and directory naming. |
-| `cella-env` | 2 | Host environment detection and forwarding. Detects and prepares environment variables for injection into containers: AI tool configs (Claude Code, Codex, Gemini), git configuration, SSH agent sockets, proxy settings, CA bundles, credential provider definitions, editor configs (neovim, tmux), and platform-specific paths. |
+| `cella-env` | 2 | Host environment detection and forwarding for AI tool configs (Claude Code, Codex, and the shared Gemini CLI and Antigravity CLI config), git configuration, SSH agent sockets, proxy settings, CA bundles, credential provider definitions, editor configs (neovim, tmux), and platform-specific paths. |
 | `cella-doctor` | 2 | Diagnostics and health checking. Runs a suite of checks (daemon reachability, Docker connectivity, container state, agent status, network configuration) and renders results as a diagnostic report. Supports automatic redaction of sensitive values. |
 | `cella-templates` | 2 | Devcontainer template lifecycle. Fetches template collections from OCI registries, caches them locally, applies templates to initialize new devcontainer configurations, and manages template options and tag resolution. |
 | `cella-oci` | 2 | Shared OCI registry client. Provides authentication (Docker config-based), artifact pulling, layer extraction, and local cache management used by both `cella-features` and `cella-templates`. |
-| `cella-tool-install` | 2 | In-container tool installation. Generates shell commands and Dockerfile layers for installing developer tools (Claude Code, Codex, neovim, etc.) into containers as part of the build or post-create lifecycle. |
+| `cella-tool-install` | 2 | Installs Antigravity CLI, Claude Code, Codex, Gemini CLI, Gemini API CLI, Neovim, and tmux in running containers through `cella up` and `cella install`. |
 | `cella-backend` | 3 | Backend trait definitions and shared container logic. Defines `ContainerBackend`, `BackendCapabilities`, and `BoxFuture` for object-safe async trait methods. Also provides shared logic for container naming, label computation, lifecycle hook execution, mount resolution, agent environment variables, network management, and UID remapping image builds. |
 | `cella-port` | 3 | Port allocation and detection. Allocates host-side ports for forwarding, tracks allocations to avoid conflicts, and detects listening ports by parsing `/proc/net/tcp` and `/proc/net/tcp6`. |
 | `cella-network` | 3 | Network configuration and MITM CA management. Defines network blocking rules with glob-based domain/path matching, proxy environment variable detection, CA certificate generation (via rcgen), and rule merging across configuration layers. |
@@ -242,7 +242,7 @@ Configuration layers are deep-merged with the following rules:
 |---|---|
 | `security` | Security mode (`disabled`, `logged`, `enforced`) for network rule enforcement |
 | `credentials` | Git credential forwarding toggle, AI credential provider enable/disable |
-| `tools` | Per-tool configuration (Claude Code, Codex, neovim config forwarding) |
+| `tools` | Eager installation, version pins where supported, and tool config forwarding |
 | `network` | Network blocking rules, proxy configuration |
 | `shell` | Preferred shell order for container sessions |
 | `cli` | CLI defaults (build options, output format) |
@@ -348,7 +348,7 @@ See [Network Proxy](network-proxy.md) for the proxy architecture and rule engine
 
 | Category | Examples |
 |---|---|
-| AI tool configuration | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, Claude Code config, Codex config, Gemini config |
+| AI tool configuration | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, Claude Code config, Codex config, shared Gemini CLI and Antigravity CLI config |
 | Git configuration | `.gitconfig`, credential helper setup |
 | SSH agent | `SSH_AUTH_SOCK` forwarding or SSH agent bridge setup |
 | Proxy settings | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` |
@@ -395,7 +395,7 @@ cella is designed for extension at several well-defined boundaries:
 
 **Credential providers**: The daemon's credential resolver supports provider plugins defined in `cella.toml`. Each provider specifies its environment variable, target domains, HTTP header, and value prefix. New providers are added declaratively without code changes. Custom providers REQUIRE explicit user consent at first use.
 
-**AI tool integrations**: `cella-env` contains per-tool modules (Claude Code, Codex, Gemini) that detect host configuration and prepare container environment variables. New tool integrations are added as modules in `cella-env` with corresponding `cella.toml` configuration sections.
+**AI tool integrations** use `cella-tool-install` for installation and `cella-config` for `cella.toml` settings. `cella-env` detects the host config directories and provider keys. Antigravity CLI uses the Gemini CLI config directory, and both it and Gemini API CLI use the existing Gemini provider.
 
 **Devcontainer features**: `cella-features` resolves features from any OCI-compliant registry. Custom feature registries are supported through standard OCI authentication (Docker config-based credentials via `cella-oci`).
 
