@@ -29,9 +29,6 @@ if [ "$TARGET_OS" = "apple-darwin" ] && [ "$TARGET_ARCH" = "x86_64" ]; then
   # A shell running under Rosetta reports x86_64 on Apple Silicon.
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
     TARGET_ARCH="aarch64"
-  else
-    echo "Error: Intel Macs are no longer supported. The last release for Intel Macs is v0.10.3." >&2
-    exit 1
   fi
 fi
 
@@ -44,6 +41,17 @@ else
   VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name"' | cut -d'"' -f4)
 fi
 VERSION_NUM="${VERSION#v}"
+
+# Intel Macs are supported up to v0.10.3.
+if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+  MAJOR="${VERSION_NUM%%.*}"
+  MINOR="${VERSION_NUM#*.}"
+  MINOR="${MINOR%%.*}"
+  if [ "$MAJOR" -gt 0 ] || [ "$MINOR" -ge 11 ]; then
+    echo "Error: cella ${VERSION} does not support Intel Macs. Set CELLA_VERSION=v0.10.3 to install the last release built for them." >&2
+    exit 1
+  fi
+fi
 
 ARCHIVE="cella-v${VERSION_NUM}-${TARGET}.tar.gz"
 URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
