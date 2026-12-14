@@ -1446,10 +1446,7 @@ async fn serve_tls_upstream(
     close_after_response: bool,
 ) -> TlsUpstreamServer {
     let (certs, key) = generate_server_cert(ca, domain);
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut tls_config = crate::mitm::tls_server_config(certs, key).unwrap();
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
@@ -1555,9 +1552,7 @@ async fn proxy_connect_tls_and_request(
     let mut root_store = rustls::RootCertStore::empty();
     let _ = root_store.add(cert_der);
 
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut tls_config = crate::mitm::tls_client_config(root_store);
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
@@ -1607,10 +1602,7 @@ async fn start_h2_tls_upstream(ca: &TestCa, domain: &str) -> TlsUpstreamServer {
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
     let (certs, key) = generate_server_cert(ca, domain);
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut tls_config = crate::mitm::tls_server_config(certs, key).unwrap();
     tls_config.alpn_protocols = vec![b"h2".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
@@ -1643,10 +1635,7 @@ async fn start_h2_tls_upstream(ca: &TestCa, domain: &str) -> TlsUpstreamServer {
 
 async fn start_tls_upgrade_upstream(ca: &TestCa, domain: &str) -> TlsUpstreamServer {
     let (certs, key) = generate_server_cert(ca, domain);
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut tls_config = crate::mitm::tls_server_config(certs, key).unwrap();
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
 
@@ -1860,9 +1849,7 @@ async fn mitm_handles_many_keepalive_cycles() {
     );
     let mut root_store = rustls::RootCertStore::empty();
     let _ = root_store.add(cert_der);
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut tls_config = crate::mitm::tls_client_config(root_store);
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
@@ -1981,9 +1968,7 @@ async fn mitm_relays_websocket_upgrade() {
     );
     let mut root_store = rustls::RootCertStore::empty();
     let _ = root_store.add(cert_der);
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut tls_config = crate::mitm::tls_client_config(root_store);
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
@@ -2066,9 +2051,7 @@ async fn mitm_blocks_upgrade_on_blocked_path() {
     );
     let mut root_store = rustls::RootCertStore::empty();
     let _ = root_store.add(cert_der);
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut tls_config = crate::mitm::tls_client_config(root_store);
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
@@ -2111,10 +2094,7 @@ async fn start_recording_tls_upstream(
     upgrade_reply: &'static str,
 ) -> WebSocketUpstream {
     let (certs, key) = generate_server_cert(ca, domain);
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut tls_config = crate::mitm::tls_server_config(certs, key).unwrap();
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2450,9 +2430,7 @@ async fn connect_mitm_tls_alpn(
     );
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add(cert_der).unwrap();
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let mut tls_config = crate::mitm::tls_client_config(root_store);
     tls_config.alpn_protocols = vec![alpn.to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).unwrap();
@@ -3066,10 +3044,7 @@ async fn start_held_stream_tls_upstream(
     accepted: Arc<AtomicUsize>,
 ) -> TlsUpstreamServer {
     let (certs, key) = generate_server_cert(ca, domain);
-    let mut tls_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .unwrap();
+    let mut tls_config = crate::mitm::tls_server_config(certs, key).unwrap();
     tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

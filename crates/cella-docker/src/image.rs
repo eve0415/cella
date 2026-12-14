@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::process::Stdio;
 
-use bollard::query_parameters::{CreateImageOptions, TagImageOptions};
+use bollard::query_parameters::{CreateImageOptions, InspectImageOptions, TagImageOptions};
 use futures_util::StreamExt;
 use tracing::{debug, info};
 
@@ -425,7 +425,11 @@ impl DockerClient {
     ///
     /// Returns `CellaDockerError::DockerApi` on API errors (not for 404).
     pub async fn image_exists(&self, image: &str) -> Result<bool, CellaDockerError> {
-        match self.inner().inspect_image(image).await {
+        match self
+            .inner()
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(_) => Ok(true),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -469,7 +473,11 @@ impl DockerClient {
         &self,
         image: &str,
     ) -> Result<ImageDetails, CellaDockerError> {
-        match self.inner().inspect_image(image).await {
+        match self
+            .inner()
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(details) => Ok(image_details_from_inspect(&details)),
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..

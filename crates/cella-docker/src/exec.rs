@@ -267,10 +267,14 @@ async fn start_attached_exec(
     container_id: &str,
     create_opts: CreateExecOptions<&str>,
 ) -> Result<Option<(String, OutputStream, InputStream)>, CellaDockerError> {
+    let tty = create_opts.tty.unwrap_or(false);
     let exec = docker.create_exec(container_id, create_opts).await?;
 
+    // bollard frames the output by the start request's TTY setting when the daemon does not
+    // say otherwise, as Podman does not, so it must match the exec's.
     let start_opts = StartExecOptions {
         detach: false,
+        tty,
         ..Default::default()
     };
 
@@ -392,6 +396,88 @@ fn spawn_resize_handler(exec_id: &str, docker: &Docker, tty: bool) -> Option<Joi
 mod tests {
     use super::*;
     use cella_backend::ExecOptions;
+
+    const TTY_OUTPUT: &[u8] = b"hi\r\nfrom a tty\r\n";
+
+    /// Answers exec create and start as Podman does: the start upgrades to a raw stream and, unlike
+    /// Docker, sends no `Api-Version` header, so the client must frame the output by the TTY setting.
+    #[cfg(unix)]
+    async fn serve_podman_exec(stream: tokio::net::UnixStream) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).await.unwrap() == 0 {
+                return;
+            }
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).await.unwrap();
+            let stream = reader.get_mut();
+            if request_line.contains("/start") {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                stream.write_all(TTY_OUTPUT).await.unwrap();
+                stream.shutdown().await.unwrap();
+                return;
+            }
+            let id = br#"{"Id":"exec-1"}"#;
+            let head = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                id.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(id).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tty_exec_output_arrives_raw_from_a_daemon_without_api_version_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("podman.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_podman_exec(stream));
+            }
+        });
+        let client =
+            DockerClient::connect_with_host(&format!("unix://{}", path.display())).unwrap();
+        let create_opts = CreateExecOptions {
+            cmd: Some(vec!["sh"]),
+            attach_stdout: Some(true),
+            tty: Some(true),
+            ..Default::default()
+        };
+
+        let (_, output, _) = start_attached_exec(client.inner(), "container-1", create_opts)
+            .await
+            .unwrap()
+            .unwrap();
+        let chunks: Vec<_> = output.collect().await;
+        let bytes: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|chunk| chunk.unwrap().into_bytes())
+            .collect();
+
+        assert_eq!(bytes, TTY_OUTPUT);
+    }
 
     #[test]
     fn build_base_exec_options_minimal() {

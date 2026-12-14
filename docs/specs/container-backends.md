@@ -497,7 +497,9 @@ Service names in `runServices` MUST match services defined in the compose file(s
 
 ### Docker Socket Discovery
 
-When the default Docker socket (`/var/run/docker.sock` or `DOCKER_HOST`) is unreachable, cella probes for alternative runtimes in the following order:
+cella first resolves the daemon the way the docker CLI does: a non-empty `DOCKER_HOST`, else the active context (`DOCKER_CONTEXT`, else `currentContext` in the docker config). Only a `unix://` result is used; any other result, and a context that no longer exists, falls back to `/var/run/docker.sock`. A socket reached through a context is recorded by context name, any other by its URI.
+
+When that socket does not exist, cella probes for alternative runtimes in the following order:
 
 1. **`docker context inspect`** -- queries the active Docker context for its unix socket endpoint. Accepts `unix://` paths and bare absolute paths. Rejects non-unix endpoints (TCP, SSH).
 

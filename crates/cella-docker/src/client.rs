@@ -18,18 +18,57 @@ fn normalize_host_endpoint(host: &str) -> String {
     }
 }
 
-/// The endpoint bollard's local-defaults path actually connects to.
+/// The URI `Docker::connect_with_host` takes for a `--docker-host` value.
 ///
-/// Mirrors `Docker::connect_with_unix_defaults`: `DOCKER_HOST` is honored only
-/// when it starts with `unix://`; any other value is ignored and the default
-/// socket is used. Recording anything else would advertise an endpoint the
-/// connection never used.
-fn local_defaults_endpoint(docker_host: Option<String>) -> BackendEndpoint {
-    BackendEndpoint::HostUri(
-        docker_host
-            .filter(|v| v.starts_with("unix://"))
-            .unwrap_or_else(|| "unix:///var/run/docker.sock".to_string()),
-    )
+/// A scheme-less `host:port` is TCP, as it was when cella called `connect_with_http` directly.
+fn connection_uri(host: &str) -> String {
+    let uri = normalize_host_endpoint(host);
+    if uri.contains("://") {
+        uri
+    } else {
+        format!("tcp://{uri}")
+    }
+}
+
+const DEFAULT_SOCKET: &str = "unix:///var/run/docker.sock";
+
+/// The socket to connect to for a host resolved the way the docker CLI resolves it: a non-empty `DOCKER_HOST`, else the current context.
+///
+/// Only a `unix://` host is used and anything else falls back to the default socket, as `Docker::connect_with_local_defaults` does.
+/// A context that no longer exists falls back to it too: bollard gives up there before trying any socket, but the documented discovery order tries the default socket first.
+fn local_socket(
+    resolved: Result<String, bollard::errors::Error>,
+) -> Result<String, bollard::errors::Error> {
+    match resolved {
+        Ok(host) if host.starts_with("unix://") => Ok(host),
+        Ok(_) => Ok(DEFAULT_SOCKET.to_string()),
+        Err(bollard::errors::Error::DockerContextNotFoundError { name }) => {
+            debug!("Docker context {name} does not exist, trying the default socket");
+            Ok(DEFAULT_SOCKET.to_string())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The endpoint to record for the local socket `host`: a context's own socket by context name, as the discovery fallback does, anything else by its URI.
+fn local_socket_endpoint(host: String, context: Option<String>) -> BackendEndpoint {
+    match context {
+        Some(name) if host != DEFAULT_SOCKET => BackendEndpoint::NamedContext(name),
+        _ => BackendEndpoint::HostUri(host),
+    }
+}
+
+/// Connect to the local socket bollard's defaults would use, recording the endpoint it reached.
+fn connect_local_defaults() -> Result<(Docker, BackendEndpoint), bollard::errors::Error> {
+    let host = local_socket(bollard::context::resolve_host(DEFAULT_SOCKET))?;
+    let docker = Docker::connect_with_host(&host)?;
+    // The host came from the current context only when `DOCKER_HOST` did not supply it.
+    let context = std::env::var("DOCKER_HOST")
+        .ok()
+        .is_none_or(|h| h.is_empty())
+        .then(bollard::context::current_context_name)
+        .flatten();
+    Ok((docker, local_socket_endpoint(host, context)))
 }
 
 /// Wrapper around the bollard Docker client.
@@ -52,10 +91,9 @@ impl DockerClient {
     /// Returns `CellaDockerError::RuntimeNotFound` if no reachable socket is found.
     pub fn connect() -> Result<Self, CellaDockerError> {
         // Fast path: bollard defaults (DOCKER_HOST or /var/run/docker.sock)
-        match Docker::connect_with_local_defaults() {
-            Ok(docker) => {
+        match connect_local_defaults() {
+            Ok((docker, endpoint)) => {
                 debug!("Connected to Docker via default socket");
-                let endpoint = local_defaults_endpoint(std::env::var("DOCKER_HOST").ok());
                 return Ok(Self {
                     inner: docker,
                     endpoint,
@@ -69,13 +107,14 @@ impl DockerClient {
         // Fallback: discover alternative sockets
         if let Some(discovered) = crate::discovery::discover_socket() {
             let path_str = discovered.path.to_string_lossy().to_string();
-            let docker = Docker::connect_with_socket(&path_str, 120, bollard::API_DEFAULT_VERSION)
-                .map_err(|e| CellaDockerError::RuntimeNotFound {
+            let docker = Docker::connect_with_host(&format!("unix://{path_str}")).map_err(|e| {
+                CellaDockerError::RuntimeNotFound {
                     message: format!(
                         "found socket at {path_str} (via {}) but failed to connect: {e}",
                         discovered.method,
                     ),
-                })?;
+                }
+            })?;
             tracing::info!("Connected to Docker via discovered socket: {path_str}");
             // Prefer the context name: the editor-side docker CLI resolves it to
             // the same daemon while inheriting the context's TLS/auth config.
@@ -101,14 +140,13 @@ impl DockerClient {
     ///
     /// Returns `CellaDockerError::RuntimeNotFound` if connection fails.
     pub fn connect_with_host(host: &str) -> Result<Self, CellaDockerError> {
-        let docker = if host.starts_with("unix://") || host.starts_with('/') {
-            let path = host.trim_prefix("unix://");
-            Docker::connect_with_socket(path, 120, bollard::API_DEFAULT_VERSION)
-        } else {
-            Docker::connect_with_http(host, 120, bollard::API_DEFAULT_VERSION)
-        }
-        .map_err(|e| CellaDockerError::RuntimeNotFound {
-            message: format!("failed to connect to Docker at {host}: {e}"),
+        // `connect_with_host` leaves requests unversioned, as the defaults constructors do.
+        // A client built with an explicit version sends it on every request, which daemons
+        // older than that API version reject.
+        let docker = Docker::connect_with_host(&connection_uri(host)).map_err(|e| {
+            CellaDockerError::RuntimeNotFound {
+                message: format!("failed to connect to Docker at {host}: {e}"),
+            }
         })?;
         let endpoint = BackendEndpoint::HostUri(normalize_host_endpoint(host));
         Ok(Self {
@@ -136,7 +174,56 @@ impl DockerClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{BackendEndpoint, local_defaults_endpoint, normalize_host_endpoint};
+    use super::{
+        BackendEndpoint, DockerClient, connect_local_defaults, connection_uri, local_socket,
+        local_socket_endpoint, normalize_host_endpoint,
+    };
+
+    const STALE_CONTEXT_CHILD: &str = "CELLA_TEST_STALE_CONTEXT_CHILD";
+
+    /// Runs `stale_context_child` in a child process whose docker config names a context that does
+    /// not exist, so no test has to mutate this process's environment.
+    #[test]
+    fn stale_context_still_tries_the_default_socket() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config.path().join("config.json"),
+            r#"{"currentContext":"removed-context"}"#,
+        )
+        .unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "client::tests::stale_context_child",
+                "--include-ignored",
+            ])
+            .env("DOCKER_CONFIG", config.path())
+            .env(STALE_CONTEXT_CHILD, "1")
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "run in a child process by stale_context_still_tries_the_default_socket"]
+    fn stale_context_child() {
+        if std::env::var_os(STALE_CONTEXT_CHILD).is_none() {
+            return;
+        }
+        match connect_local_defaults() {
+            Ok((_, endpoint)) => assert_eq!(endpoint, default_socket()),
+            Err(e) => assert!(
+                matches!(e, bollard::errors::Error::SocketNotFoundError(_)),
+                "expected the default socket to be tried, got {e:?}"
+            ),
+        }
+    }
 
     #[test]
     fn bare_path_gets_unix_prefix() {
@@ -163,29 +250,134 @@ mod tests {
     }
 
     #[test]
-    fn local_defaults_without_docker_host_uses_default_socket() {
+    fn connection_uri_adds_the_scheme_bollard_needs() {
+        assert_eq!(connection_uri("/tmp/d.sock"), "unix:///tmp/d.sock");
+        assert_eq!(connection_uri("localhost:2375"), "tcp://localhost:2375");
+        assert_eq!(connection_uri("unix:///tmp/d.sock"), "unix:///tmp/d.sock");
         assert_eq!(
-            local_defaults_endpoint(None),
-            BackendEndpoint::HostUri("unix:///var/run/docker.sock".to_string())
+            connection_uri("tcp://localhost:2375"),
+            "tcp://localhost:2375"
+        );
+        assert_eq!(
+            connection_uri("http://localhost:2375"),
+            "http://localhost:2375"
+        );
+    }
+
+    fn default_socket() -> BackendEndpoint {
+        BackendEndpoint::HostUri("unix:///var/run/docker.sock".to_string())
+    }
+
+    #[test]
+    fn local_socket_uses_a_unix_host() {
+        let socket = local_socket(Ok("unix:///tmp/custom.sock".to_string())).unwrap();
+        assert_eq!(socket, "unix:///tmp/custom.sock");
+    }
+
+    #[test]
+    fn local_socket_falls_back_to_the_default_socket_for_a_non_unix_host() {
+        let socket = local_socket(Ok("tcp://localhost:2375".to_string())).unwrap();
+        assert_eq!(socket, "unix:///var/run/docker.sock");
+    }
+
+    #[test]
+    fn local_socket_falls_back_to_the_default_socket_for_a_missing_context() {
+        let missing = bollard::errors::Error::DockerContextNotFoundError {
+            name: "removed-context".to_string(),
+        };
+        assert_eq!(
+            local_socket(Err(missing)).unwrap(),
+            "unix:///var/run/docker.sock"
         );
     }
 
     #[test]
-    fn local_defaults_honors_unix_docker_host() {
+    fn local_socket_passes_other_errors_through() {
+        let other = bollard::errors::Error::SocketNotFoundError("/missing.sock".to_string());
+        assert!(matches!(
+            local_socket(Err(other)),
+            Err(bollard::errors::Error::SocketNotFoundError(_))
+        ));
+    }
+
+    #[test]
+    fn local_socket_endpoint_records_a_host_by_uri() {
         assert_eq!(
-            local_defaults_endpoint(Some("unix:///tmp/custom.sock".to_string())),
+            local_socket_endpoint("unix:///tmp/custom.sock".to_string(), None),
             BackendEndpoint::HostUri("unix:///tmp/custom.sock".to_string())
         );
+        assert_eq!(
+            local_socket_endpoint("unix:///var/run/docker.sock".to_string(), None),
+            default_socket()
+        );
     }
 
     #[test]
-    fn local_defaults_ignores_non_unix_docker_host() {
-        // Mirrors bollard: a tcp:// DOCKER_HOST is ignored by
-        // connect_with_unix_defaults, so it must not be advertised.
+    fn local_socket_endpoint_records_a_context_socket_by_name() {
         assert_eq!(
-            local_defaults_endpoint(Some("tcp://localhost:2375".to_string())),
-            BackendEndpoint::HostUri("unix:///var/run/docker.sock".to_string())
+            local_socket_endpoint(
+                "unix:///home/u/.colima/docker.sock".to_string(),
+                Some("colima".to_string())
+            ),
+            BackendEndpoint::NamedContext("colima".to_string())
         );
+    }
+
+    #[test]
+    fn local_socket_endpoint_records_the_default_socket_by_uri_even_with_a_context() {
+        // A context resolving to the default socket, a non-unix context and a missing context
+        // all end up on the default socket.
+        assert_eq!(
+            local_socket_endpoint(
+                "unix:///var/run/docker.sock".to_string(),
+                Some("default".to_string())
+            ),
+            default_socket()
+        );
+    }
+
+    /// Serves one request on a Unix socket and returns its request line.
+    #[cfg(unix)]
+    async fn request_line_of_ping(host: impl FnOnce(&std::path::Path) -> String) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).await.unwrap();
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() > 2 {
+                line.clear();
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .unwrap();
+            request_line
+        });
+
+        let client = DockerClient::connect_with_host(&host(&path)).unwrap();
+        client.ping().await.unwrap();
+        server.await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_unix_host_sends_unversioned_requests() {
+        let line = request_line_of_ping(|p| format!("unix://{}", p.display())).await;
+        assert_eq!(line, "GET /_ping HTTP/1.1\r\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bare_socket_path_sends_unversioned_requests() {
+        let line = request_line_of_ping(|p| p.display().to_string()).await;
+        assert_eq!(line, "GET /_ping HTTP/1.1\r\n");
     }
 }
 

@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use bollard::query_parameters::RemoveImageOptions;
+use bollard::query_parameters::{InspectImageOptions, RemoveImageOptions};
 
 use cella_backend::BuildOptions;
 
@@ -66,7 +66,11 @@ async fn label_is_baked_into_built_image() {
 
     // Read the raw label map (inspect_image_details only exposes the metadata
     // label, so go through bollard directly).
-    let label_value = match client.inner().inspect_image(&image_name).await {
+    let label_value = match client
+        .inner()
+        .inspect_image(&image_name, None::<InspectImageOptions>)
+        .await
+    {
         Ok(details) => details
             .config
             .as_ref()

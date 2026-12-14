@@ -44,7 +44,7 @@ rust-version = "1.100.0"
 
 [workspace.dependencies]
 # Async runtime
-tokio = { version = "=1.54.1", features = [
+tokio = { version = "=1.54.2", features = [
     "fs",
     "io-std",
     "io-util",
@@ -58,10 +58,10 @@ tokio = { version = "=1.54.1", features = [
 ] }
 
 # Serialization
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 yaml_serde = "=0.10.7"
-toml = "=1.2.1"
+toml = "=1.2.3"
 
 # Encoding
 base64 = "=0.23.1"
@@ -74,7 +74,7 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "json"] }
 
 # CLI
-clap = { version = "=4.6.8", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 clap_complete = "=4.6.12"
 
 # Interactive prompts
@@ -84,10 +84,10 @@ inquire = "=0.9.5"
 miette = { version = "=7.6.0", features = ["fancy"] }
 
 # Docker client
-bollard = "=0.21.1"
+bollard = "=0.22.0"
 
 # Hashing
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 hex = "=0.4.3"
 olpc-cjson = "=0.1.4"
 
@@ -97,14 +97,14 @@ bytes = "=1.12.2"
 
 # Terminal
 crossterm = { version = "=0.29.0", default-features = false }
-owo-colors = "=4.4.0"
+owo-colors = "=4.4.2"
 terminal_size = "=0.4.4"
 
 # Progress display
 indicatif = "=0.18.6"
 
 # Timestamps
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 
 # Tar archives
 tar = "=0.4.46"
@@ -139,23 +139,23 @@ semver = "=1.0.28"
 glob = "=0.3.4"
 
 # JSONC editing
-jsonc-parser = { version = "=0.34.0", features = ["cst"] }
+jsonc-parser = { version = "=0.34.2", features = ["cst"] }
 
 # Certificate management
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-native-certs = "=0.8.5"
 tokio-rustls = "=0.26.6"
 tokio-stream = "=0.1.19"
 
 # HTTP proxy (MITM relay)
-hyper = { version = "=1.12.0", features = ["server", "client", "http1", "http2"] }
-hyper-util = { version = "=0.1.21", features = ["tokio", "server-auto", "http1", "http2"] }
-http = "=1.5.0"
+hyper = { version = "=1.13.1", features = ["server", "client", "http1", "http2"] }
+hyper-util = { version = "=0.1.22", features = ["tokio", "server-auto", "http1", "http2"] }
+http = "=1.6.0"
 http-body-util = "=0.1.5"
 
 # File watching
-notify = "=8.2.2"
+notify = "=9.0.0"
 
 # Process inspection
 nix = { version = "=0.32.0", default-features = false, features = ["signal", "term", "user"] }
@@ -191,7 +191,7 @@ wayland-client = "=0.31.15"
 # backend compiled in and silently falls through to X11.
 arboard = { version = "=3.7.0", features = ["wayland-data-control"] }
 insta = { version = "=1.49.0", features = ["json", "yaml", "redactions"] }
-trybuild = "=1.0.125"
+trybuild = "=1.0.127"
 divan = "=0.1.21"
 
 # Internal crates
