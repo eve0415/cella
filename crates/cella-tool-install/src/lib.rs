@@ -752,8 +752,9 @@ async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecR
         };
         format!("v{pin}")
     };
+    // Extracting as root keeps the archive's 1001:1001 owner, which `mv` carries into /usr/local/bin.
     let command = format!(
-        "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash"
+        "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash && chown root:root /usr/local/bin/gemini-api"
     );
 
     let result = ctx
@@ -771,7 +772,6 @@ async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecR
         .unwrap_or_else(|error| failed_exec(error.to_string()));
 
     if result.exit_code == 0
-        && version != "latest"
         && !is_gemini_api_installed(
             ctx.client,
             ctx.container_id,
@@ -782,7 +782,7 @@ async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecR
         .await
     {
         return Some(failed_exec(format!(
-            "gemini-api on the login PATH does not report version {version} after installing to /usr/local/bin"
+            "gemini-api on the login PATH does not run or report version {version} after installing to /usr/local/bin"
         )));
     }
     Some(result)
@@ -4279,38 +4279,35 @@ exit 1
                 ok_exit(127),
                 "latest",
                 Some(
-                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash",
+                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash && chown root:root /usr/local/bin/gemini-api",
                 ),
-                None,
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
             ),
             (
                 "0.5.1",
                 ok_stdout(0, GEMINI_API_0_5_10_JSON),
                 "v0.5.1",
                 None,
-                Some(ok_stdout(0, GEMINI_API_0_5_1_JSON)),
+                ok_stdout(0, GEMINI_API_0_5_1_JSON),
             ),
             (
                 "0.7.0",
                 ok_exit(127),
                 "v0.7.0",
                 Some(
-                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash",
+                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash && chown root:root /usr/local/bin/gemini-api",
                 ),
-                Some(ok_stdout(0, GEMINI_API_0_7_0_JSON)),
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
             ),
             (
                 "v0.7.0",
                 ok_exit(127),
                 "v0.7.0",
                 None,
-                Some(ok_stdout(0, GEMINI_API_0_7_0_JSON)),
+                ok_stdout(0, GEMINI_API_0_7_0_JSON),
             ),
         ] {
-            let mut responses = vec![Ok(probe), Ok(ok_exit(0))];
-            responses.extend(reprobe.map(Ok));
-            let expected_calls = responses.len();
-            let backend = MockBackend::new(responses);
+            let backend = MockBackend::new(vec![Ok(probe), Ok(ok_exit(0)), Ok(reprobe)]);
             let ctx = test_ctx(&backend, None);
 
             let result = install_gemini_api(&ctx, version)
@@ -4319,19 +4316,17 @@ exit 1
 
             assert_eq!(result.exit_code, 0, "{version}");
             let calls = backend.calls();
-            assert_eq!(calls.len(), expected_calls, "{version}");
-            assert_eq!(
-                calls[0].cmd,
-                [
-                    "sh",
-                    "-l",
-                    "-c",
-                    "gemini-api version --output-format=json --color=never"
-                ]
-            );
+            assert_eq!(calls.len(), 3, "{version}");
+            let probe_cmd = [
+                "sh",
+                "-l",
+                "-c",
+                "gemini-api version --output-format=json --color=never",
+            ];
+            assert_eq!(calls[0].cmd, probe_cmd);
             assert_eq!(calls[0].user.as_deref(), Some("vscode"));
             let command = format!(
-                "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash"
+                "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash && chown root:root /usr/local/bin/gemini-api"
             );
             assert_eq!(
                 calls[1].cmd,
@@ -4343,19 +4338,23 @@ exit 1
             }
             assert_eq!(calls[1].user.as_deref(), Some("root"));
             assert_eq!(calls[1].env, None);
-            if expected_calls == 3 {
-                assert_eq!(
-                    calls[2].cmd,
-                    [
-                        "sh",
-                        "-l",
-                        "-c",
-                        "gemini-api version --output-format=json --color=never"
-                    ]
-                );
-                assert_eq!(calls[2].user.as_deref(), Some("vscode"));
-            }
+            assert_eq!(calls[2].cmd, probe_cmd);
+            assert_eq!(calls[2].user.as_deref(), Some("vscode"));
         }
+    }
+
+    #[tokio::test]
+    async fn install_gemini_api_fails_when_latest_does_not_run_afterwards() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0)), Ok(ok_exit(127))]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_gemini_api(&ctx, "latest")
+            .await
+            .expect("installer should run");
+
+        assert_ne!(result.exit_code, 0);
+        assert!(result.stderr.contains("does not run"), "{}", result.stderr);
+        assert_eq!(backend.calls().len(), 3);
     }
 
     #[tokio::test]
