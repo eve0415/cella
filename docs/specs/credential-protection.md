@@ -771,6 +771,7 @@ Credential domains are routed through the agent's MITM proxy. The proxy spec (se
 **Known limitations of the MITM approach:**
 - **ECH (Encrypted Client Hello)** — future TLS extension that encrypts the SNI field, preventing domain-based routing decisions. When ECH is widely deployed, the MITM proxy will need alternative routing (e.g. DNS-based).
 - **Certificate pinning** — tools that pin certificates (e.g. some `curl` builds, mobile SDKs) will reject the MITM certificate. This is expected and acceptable — those tools cannot use credential protection.
+- **Non-HTTP protocols** — the MITM proxy only handles HTTP/1.1 over TLS. gRPC, WebSocket, and other protocols over the same domains are not intercepted.
 - **Protocol upgrades** — the credential tunnel forwards HTTP requests and responses and strips upgrade headers. This prevents WebSocket sessions for `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`.
 
 ### Request Hardening

@@ -130,8 +130,10 @@ Install tools into a running container:
 
 ```sh
 cella install                    # interactive selector
+cella install claude-code nvim   # install specific tools
 cella install antigravity gemini-api  # install specific tools
 cella install --all              # install everything
+cella install codex --version 0.1.2  # pin a version
 cella install gemini-api --version 0.7.0  # pin a version
 ```
 
@@ -190,7 +192,7 @@ The mount shares updater state in `~/.gemini/antigravity-cli/updater/` with the 
 
 #### `[tools.gemini]`
 
-Since June 18, 2026, Google has directed Gemini CLI users on the free, Google AI Pro, and Google AI Ultra tiers to Antigravity CLI. Gemini CLI remains available with Gemini Code Assist Standard or Enterprise and paid Gemini API keys. [Gemini Code Assist docs](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals), [Gemini CLI plans](https://geminicli.com/plans/?category=api_key)
+Since June 18, 2026, Google has directed Gemini CLI users on the free, Google AI Pro, and Google AI Ultra tiers to Antigravity CLI. Gemini CLI remains available with Gemini Code Assist Standard or Enterprise and paid Gemini API keys. [Gemini Code Assist docs](https://developers.google.com/gemini-code-assist/docs/deprecations/code-assist-individuals), [Google Developers Blog](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/)
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -213,7 +215,7 @@ Gemini API CLI (`gemini-api`) provides terminal and script access to the Gemini 
 |-------|------|---------|-------------|
 | `version` | string | `"latest"` | `"latest"` or a pin such as `"0.7.0"` or `"v0.7.0"`. The first pinnable release is `v0.3.0`. |
 
-Without D-Bus, `gemini-api auth login` saves the key in plain text in `~/.config/gemini-api/config.yaml`. Set `GEMINI_NO_KEYRING` to `"1"` in `containerEnv` to select file storage explicitly. [Gemini API CLI docs](https://github.com/google-gemini/gemini-api-cli)
+Without D-Bus, `gemini-api auth login` saves the key in plain text in `~/.config/gemini-api/config.yaml`. Set `GEMINI_NO_KEYRING` to `"true"` in `containerEnv` to select file storage explicitly. [Gemini API CLI docs](https://github.com/google-gemini/gemini-api-cli)
 
 The WebSocket connections used by `gemini-api environments connect` and `gemini-api environments serve`, including workers provisioned by `gemini-api environments poll`, are unavailable under [credential protection](credential-protection.md).
 

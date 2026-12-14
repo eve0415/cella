@@ -54,15 +54,18 @@ Cella automatically forwards your host environment into containers -- no manual 
 
 ### AI tool integration
 
-Install AI coding tools and Gemini API CLI into a running container.
+Install AI coding tools into running containers and forward their host config automatically:
 
 ```sh
-cella install claude-code codex
-cella install antigravity gemini-api
+cella install claude-code    # install Claude Code (mounts ~/.claude/)
+cella install codex          # install Codex CLI (mounts ~/.codex/)
+cella install antigravity gemini-api  # install Antigravity CLI and Gemini API CLI
 cella install --all          # install everything
 ```
 
-Config mounts are set up at container creation. Gemini CLI and Antigravity CLI share `~/.gemini/`. Provider API keys are read from the host on each `exec` or `shell`. See the [configuration guide](configuration.md) for forwarded paths and the [Antigravity setup](configuration.md#toolsantigravity) for login options.
+AI provider API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) are read live from the host on every `exec` or `shell` -- never baked into the image. Control which providers are forwarded in [cella.toml](configuration.md).
+
+Antigravity CLI shares `~/.gemini/` with Gemini CLI; see [`[tools.antigravity]`](configuration.md#toolsantigravity) for login options.
 
 ### Port forwarding
 
@@ -143,7 +146,7 @@ Example project config (`.devcontainer/cella.toml`):
 gh = true
 
 [tools]
-install = ["antigravity", "gemini-api", "nvim"]
+install = ["claude-code", "nvim"]
 ```
 
 See the [configuration guide](configuration.md) for all settings and merge semantics.
