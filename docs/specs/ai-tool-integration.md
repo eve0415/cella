@@ -131,6 +131,7 @@ curl -fsSL https://antigravity.google/cli/install.sh | bash
 ```
 
 The installer writes `~/.local/bin/agy` and runs `agy install` to configure the shell profiles used to find the binary.
+It exits 0 without reinstalling when `~/.local/bin/agy` already exists, so after it exits 0 cella runs `"$HOME/.local/bin/agy" --version` as the remote user and fails the step when that does not exit 0.
 
 **Claude Code** uses the official native installer:
 ```sh

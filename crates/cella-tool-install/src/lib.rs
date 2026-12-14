@@ -634,22 +634,41 @@ async fn install_antigravity(ctx: &InstallCtx<'_>) -> Option<ExecResult> {
         return None;
     }
 
-    Some(
-        ctx.client
-            .exec_command(
-                ctx.container_id,
-                &ExecOptions {
-                    cmd: piped_installer_cmd(
-                        "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-                    ),
-                    user: Some(ctx.remote_user.to_string()),
-                    env: tool_exec_env(ctx.probed_env),
-                    working_dir: None,
-                },
-            )
-            .await
-            .unwrap_or_else(|error| failed_exec(error.to_string())),
-    )
+    let result = ctx
+        .client
+        .exec_command(
+            ctx.container_id,
+            &ExecOptions {
+                cmd: piped_installer_cmd(
+                    "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+                ),
+                user: Some(ctx.remote_user.to_string()),
+                env: tool_exec_env(ctx.probed_env),
+                working_dir: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| failed_exec(error.to_string()));
+
+    // The vendor installer exits 0 without reinstalling when the binary already exists.
+    // Probe that file directly: the probed PATH predates the install and may lack ~/.local/bin.
+    if result.exit_code == 0
+        && !probe_as_remote_user(
+            ctx.client,
+            ctx.container_id,
+            ctx.remote_user,
+            r#""$HOME/.local/bin/agy" --version"#,
+            ctx.probed_env,
+        )
+        .await
+        .is_ok_and(|probe| probe.exit_code == 0)
+    {
+        return Some(failed_exec(
+            "~/.local/bin/agy --version fails, and the vendor installer skips an existing binary; delete ~/.local/bin/agy and retry"
+                .to_string(),
+        ));
+    }
+    Some(result)
 }
 
 // ── Gemini API CLI ───────────────────────────────────────────────────────────
@@ -4150,7 +4169,7 @@ exit 1
 
     #[tokio::test]
     async fn install_antigravity_runs_native_installer_as_remote_user() {
-        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0))]);
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0)), Ok(ok_exit(0))]);
         let env = ProbedEnv::from([
             ("PATH".to_string(), "/opt/tools/bin:/usr/bin".to_string()),
             ("HOME".to_string(), "/home/vscode".to_string()),
@@ -4163,7 +4182,7 @@ exit 1
 
         assert_eq!(result.exit_code, 0);
         let calls = backend.calls();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[0].cmd, ["sh", "-c", "agy --version"]);
         assert_eq!(calls[0].user.as_deref(), Some("vscode"));
         assert_eq!(
@@ -4184,6 +4203,58 @@ exit 1
                 "HOME=/home/vscode".to_string()
             ])
         );
+        assert_eq!(
+            calls[2].cmd,
+            ["sh", "-c", r#""$HOME/.local/bin/agy" --version"#]
+        );
+        assert_eq!(calls[2].user.as_deref(), Some("vscode"));
+        assert_eq!(calls[2].env, calls[1].env);
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_fails_when_the_installer_kept_a_broken_agy() {
+        let backend = MockBackend::new(vec![
+            Ok(fail_exit(126, "agy: cannot execute binary file")),
+            Ok(ok_stdout(
+                0,
+                "Notice: 'agy' is already installed at /home/vscode/.local/bin/agy.\n",
+            )),
+            Ok(fail_exit(126, "agy: cannot execute binary file")),
+        ]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_ne!(result.exit_code, 0);
+        assert!(
+            result.stderr.contains("delete ~/.local/bin/agy")
+                && result.stderr.contains("installer skips an existing binary"),
+            "{}",
+            result.stderr
+        );
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls[2].cmd,
+            ["sh", "-l", "-c", r#""$HOME/.local/bin/agy" --version"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_reports_a_failed_installer_without_reprobing() {
+        let stderr = "curl: (22) The requested URL returned error: 503";
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(fail_exit(22, stderr))]);
+        let ctx = test_ctx(&backend, None);
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_eq!(result.exit_code, 22);
+        assert_eq!(result.stderr, stderr);
+        assert_eq!(backend.calls().len(), 2);
     }
 
     #[tokio::test]
