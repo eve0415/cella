@@ -162,7 +162,9 @@ curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/s
 curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash
 ```
 
-The installer verifies the archive against the release's `checksums.txt`. cella adds the `v` prefix to bare pins. `v0.3.0` is the first pinnable release because earlier releases lack the checksum asset. [Gemini API CLI releases](https://github.com/google-gemini/gemini-api-cli/releases)
+The installer verifies the archive against the release's `checksums.txt`. cella adds the `v` prefix to bare pins. After a pinned install, cella runs the version probe again and fails the step when the `gemini-api` on the login PATH does not report the pin.
+
+Both vendor installers run under `bash -o pipefail -c`, so a failed download fails the step instead of piping an empty script into `bash`. `v0.3.0` is the first pinnable release because earlier releases lack the checksum asset. [Gemini API CLI releases](https://github.com/google-gemini/gemini-api-cli/releases)
 
 **Neovim** downloads from GitHub releases:
 ```
