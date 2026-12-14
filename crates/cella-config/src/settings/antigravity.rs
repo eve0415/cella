@@ -5,7 +5,7 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields, try_from = "toml::Table")]
 pub struct Antigravity {}
 
-// Serde's direct derive for an empty braced struct generates an empty enum.
+// Serde's derive for an empty braced struct generates an empty field enum, which `clippy::empty_enums` rejects, so deserialize through `try_from` instead.
 impl TryFrom<toml::Table> for Antigravity {
     type Error = String;
 

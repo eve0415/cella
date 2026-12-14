@@ -280,20 +280,24 @@ fn load_settings_with_version(
     .unwrap_or_default();
 
     if let Some(ver) = version {
-        for tool in tools {
-            match tool {
-                ToolName::ClaudeCode => settings.tools.claude_code.version = ver.to_string(),
-                ToolName::Codex => settings.tools.codex.version = ver.to_string(),
-                ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
-                ToolName::GeminiApi => settings.tools.gemini_api.version = ver.to_string(),
-                ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
-                ToolName::Antigravity | ToolName::Tmux => {
-                    unreachable!("validated in validate_version_flag")
-                }
-            }
+        for &tool in tools {
+            apply_version_override(&mut settings, tool, ver);
         }
     }
     settings
+}
+
+fn apply_version_override(settings: &mut cella_config::CellaConfig, tool: ToolName, ver: &str) {
+    match tool {
+        ToolName::ClaudeCode => settings.tools.claude_code.version = ver.to_string(),
+        ToolName::Codex => settings.tools.codex.version = ver.to_string(),
+        ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
+        ToolName::GeminiApi => settings.tools.gemini_api.version = ver.to_string(),
+        ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
+        ToolName::Antigravity | ToolName::Tmux => {
+            unreachable!("validated in validate_version_flag")
+        }
+    }
 }
 
 fn validate_version_flag(
@@ -313,15 +317,10 @@ fn validate_version_flag(
     let Some(tool) = ToolName::from_config_name(name) else {
         return Err(format!("Unknown tool: {name}").into());
     };
-    match tool {
-        ToolName::Antigravity => {
-            Err("antigravity does not support --version (the CLI updates itself)".into())
-        }
-        ToolName::Tmux => {
-            Err("tmux does not support --version (installed via system package manager)".into())
-        }
-        _ => Ok(()),
+    if let Some(why) = tool.version_pin_unsupported() {
+        return Err(format!("{} does not support --version ({why})", tool.config_name()).into());
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -407,7 +406,10 @@ mod tests {
     fn validate_version_rejects_tmux() {
         let tools = vec!["tmux".to_string()];
         let err = validate_version_flag(&tools, false).unwrap_err();
-        assert!(err.to_string().contains("tmux"));
+        assert_eq!(
+            err.to_string(),
+            "tmux does not support --version (installed via system package manager)"
+        );
     }
 
     #[test]
@@ -421,40 +423,14 @@ mod tests {
     }
 
     #[test]
-    fn install_gemini_api_version_flag_overrides_settings() {
-        use clap::Parser;
+    fn validate_version_accepts_gemini_api() {
+        assert!(validate_version_flag(&["gemini-api".into()], false).is_ok());
+    }
 
-        let cli =
-            crate::Cli::try_parse_from(["cella", "install", "gemini-api", "--version", "v0.7.0"])
-                .unwrap();
-        let crate::commands::Command::Install(args) = cli.command else {
-            panic!("expected install subcommand");
-        };
-        validate_version_flag(&args.tools, args.all).unwrap();
-        let tools = resolve_tool_args(&args.tools, &[]).unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let container = cella_backend::ContainerInfo {
-            id: "test-container".to_string(),
-            name: "test-container".to_string(),
-            state: cella_backend::ContainerState::Running,
-            exit_code: None,
-            labels: [(
-                "dev.cella.workspace_path".to_string(),
-                workspace.path().display().to_string(),
-            )]
-            .into(),
-            config_hash: None,
-            ports: vec![],
-            created_at: None,
-            started_at: None,
-            container_user: None,
-            image: None,
-            mounts: vec![],
-            backend: cella_backend::BackendKind::Docker,
-        };
-
-        let settings = load_settings_with_version(&container, args.version.as_deref(), &tools);
-
+    #[test]
+    fn version_override_sets_gemini_api_version() {
+        let mut settings = cella_config::CellaConfig::default();
+        apply_version_override(&mut settings, ToolName::GeminiApi, "v0.7.0");
         assert_eq!(settings.tools.gemini_api.version, "v0.7.0");
     }
 

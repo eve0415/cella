@@ -70,8 +70,7 @@ version = "0.1.2"
 
     #[test]
     fn antigravity_accepts_an_empty_table() {
-        let tools: Tools = toml::from_str("[antigravity]").unwrap();
-        let Antigravity {} = tools.antigravity;
+        assert!(toml::from_str::<Tools>("[antigravity]").is_ok());
     }
 
     #[test]
