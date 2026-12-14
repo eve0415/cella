@@ -5,14 +5,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tokio::io::{BufReader, Join, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot};
+
+/// An agent's reverse-tunnel connection as the control server read it: the
+/// read side keeps the buffer that parsed the handshake line, so bytes the
+/// agent sent right behind it reach the relay.
+pub type TunnelStream = Join<BufReader<ReadHalf<TcpStream>>, WriteHalf<TcpStream>>;
 
 /// Manages pending reverse-tunnel requests and matches them with incoming
 /// tunnel connections from agents.
 pub struct TunnelBroker {
     next_id: AtomicU64,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<TcpStream>>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<TunnelStream>>>>,
 }
 
 impl Default for TunnelBroker {
@@ -30,7 +36,7 @@ impl TunnelBroker {
     }
 
     /// Allocate a connection ID and register a waiter.
-    pub async fn request_tunnel(&self) -> (u64, oneshot::Receiver<TcpStream>) {
+    pub async fn request_tunnel(&self) -> (u64, oneshot::Receiver<TunnelStream>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -40,7 +46,7 @@ impl TunnelBroker {
     /// Deliver a reverse tunnel connection from an agent.
     ///
     /// Returns `false` if no pending request matches (timed out or spurious).
-    pub async fn deliver(&self, connection_id: u64, stream: TcpStream) -> bool {
+    pub async fn deliver(&self, connection_id: u64, stream: TunnelStream) -> bool {
         self.pending
             .lock()
             .await
@@ -57,6 +63,11 @@ impl TunnelBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tunnel_stream(stream: TcpStream) -> TunnelStream {
+        let (reader, writer) = tokio::io::split(stream);
+        tokio::io::join(BufReader::new(reader), writer)
+    }
 
     #[tokio::test]
     async fn request_returns_incrementing_ids() {
@@ -78,7 +89,7 @@ mod tests {
         let (accepted, _) = listener.accept().await.unwrap();
         let _ = connect_handle.await;
 
-        assert!(broker.deliver(id, accepted).await);
+        assert!(broker.deliver(id, tunnel_stream(accepted)).await);
         assert!(rx.await.is_ok());
     }
 
@@ -92,7 +103,7 @@ mod tests {
         let (accepted, _) = listener.accept().await.unwrap();
         let _ = connect_handle.await;
 
-        assert!(!broker.deliver(999, accepted).await);
+        assert!(!broker.deliver(999, tunnel_stream(accepted)).await);
     }
 
     #[tokio::test]
@@ -124,6 +135,6 @@ mod tests {
         let (accepted, _) = listener.accept().await.unwrap();
         let _ = connect_handle.await;
 
-        assert!(!broker.deliver(id, accepted).await);
+        assert!(!broker.deliver(id, tunnel_stream(accepted)).await);
     }
 }

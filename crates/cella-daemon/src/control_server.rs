@@ -206,16 +206,15 @@ const MAGIC_CREDENTIAL: u8 = 0x03;
 /// the connection. If the first byte is `{` (0x7B), the connection falls
 /// back to deprecated JSON trial deserialization for pre-magic-byte agents.
 async fn handle_incoming_connection(
-    stream: tokio::net::TcpStream,
+    mut stream: tokio::net::TcpStream,
     ctx: &ControlContext,
 ) -> Result<(), CellaDaemonError> {
     use tokio::io::AsyncReadExt;
 
-    let (reader, writer) = tokio::io::split(stream);
-    let mut reader = BufReader::new(reader);
-
-    // Peek at the first byte to decide connection type.
-    let first_byte = match reader.read_u8().await {
+    // Read the magic byte straight off the socket: a buffered read here would
+    // pull in bytes the peer sent right behind it, which the credential mux
+    // handler (taking the bare stream) would then never see.
+    let first_byte = match stream.read_u8().await {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
         Err(e) => {
@@ -227,8 +226,6 @@ async fn handle_incoming_connection(
 
     match first_byte {
         MAGIC_CREDENTIAL => {
-            // Reassemble the underlying TcpStream for the mux handler.
-            let stream = reader.into_inner().unsplit(writer);
             let _ = crate::credential_mux::handle_credential_connection(
                 stream,
                 ctx.phantom_registry.clone(),
@@ -238,12 +235,14 @@ async fn handle_incoming_connection(
         }
         // JSON start — fall back to legacy trial deserialization.
         // Prepend the consumed `{` byte so the JSON line reader sees it.
-        b'{' => handle_json_connection(first_byte, reader, writer, ctx).await,
+        b'{' => {
+            let (reader, writer) = tokio::io::split(stream);
+            handle_json_connection(first_byte, BufReader::new(reader), writer, ctx).await
+        }
         _ => {
             warn!("Unknown magic byte 0x{first_byte:02x}, closing connection");
-            let mut writer = writer;
             send_reject(
-                &mut writer,
+                &mut stream,
                 format!("unknown magic byte 0x{first_byte:02x}"),
             )
             .await;
@@ -320,7 +319,9 @@ async fn handle_tunnel_connection(
         return;
     }
 
-    let stream = reader.into_inner().unsplit(writer);
+    // Keep the BufReader: it may already hold bytes the agent relayed from
+    // the target right behind the handshake line.
+    let stream = tokio::io::join(reader, writer);
     if ctx.tunnel_broker.deliver(hs.connection_id, stream).await {
         debug!("Tunnel connection {} delivered", hs.connection_id);
     } else {
@@ -5312,6 +5313,95 @@ branch refs/heads/feat-b
 
         drop(persistent);
         let _ = srv.shutdown_tx.send(true);
+    }
+
+    // ---------------------------------------------------------------
+    // Preamble discrimination keeps bytes sent in the same burst
+    // ---------------------------------------------------------------
+
+    /// Accept a loopback connection whose client has already written `burst`
+    /// in one `write_all` and closed its write side, so the daemon's first
+    /// read can pull everything at once. Returns the daemon-side stream and
+    /// the client stream (still open for reading the daemon's replies).
+    async fn accepted_after_burst(burst: &[u8]) -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        client.write_all(burst).await.unwrap();
+        client.shutdown().await.unwrap();
+        (accepted, client)
+    }
+
+    #[tokio::test]
+    async fn credential_mux_processes_frame_sent_with_magic_byte() {
+        use tokio::io::AsyncReadExt;
+
+        let ctx = test_control_context(Arc::new(Mutex::new(HashMap::new())), "tok");
+        let request_id = 0x0102_0304;
+        let mut burst = vec![MAGIC_CREDENTIAL];
+        crate::credential_mux::write_frame(
+            &mut burst,
+            request_id,
+            crate::credential_mux::FRAME_HANDSHAKE,
+            b"not json",
+        )
+        .await
+        .unwrap();
+        let (accepted, mut client) = accepted_after_burst(&burst).await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_incoming_connection(accepted, &ctx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        let mut cursor = std::io::Cursor::new(reply);
+        let (rid, frame_type, _) = crate::credential_mux::read_frame_header(&mut cursor)
+            .await
+            .expect("mux must answer the frame that arrived with the magic byte");
+        assert_eq!(rid, request_id);
+        assert_eq!(frame_type, crate::credential_mux::FRAME_ERROR);
+    }
+
+    #[tokio::test]
+    async fn tunnel_delivers_bytes_sent_with_handshake() {
+        use tokio::io::AsyncReadExt;
+
+        let ctx = test_control_context(Arc::new(Mutex::new(HashMap::new())), "tok");
+        let (connection_id, rx) = ctx.tunnel_broker.request_tunnel().await;
+        let handshake = TunnelHandshake {
+            auth_token: "tok".to_string(),
+            connection_id,
+        };
+        let banner = b"SSH-2.0-OpenSSH_9.9\r\n";
+        let mut burst = serde_json::to_vec(&handshake).unwrap();
+        burst.push(b'\n');
+        burst.extend_from_slice(banner);
+        let (accepted, _client) = accepted_after_burst(&burst).await;
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_incoming_connection(accepted, &ctx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let mut tunnel = rx.await.expect("tunnel must be delivered");
+        let mut relayed = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tunnel.read_to_end(&mut relayed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(relayed, banner);
     }
 
     // ---------------------------------------------------------------
