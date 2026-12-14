@@ -49,5 +49,9 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 name = "frame_payload"
 harness = false
 
+[[bench]]
+name = "mitm_tls"
+harness = false
+
 [lints]
 workspace = true

@@ -618,6 +618,7 @@ dependencies = [
  "cella-network",
  "cella-protocol",
  "clap",
+ "divan",
  "miette",
  "serde_json",
  "tempfile",
