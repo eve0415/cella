@@ -15,7 +15,7 @@ fn default_latest() -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Gemini {
-    /// Bind-mount `~/.gemini` from host into the container (default: true).
+    /// Bind-mount `~/.gemini`, including Antigravity CLI settings, from host into the container (default: true).
     #[serde(default = "default_true")]
     pub forward_config: bool,
 
