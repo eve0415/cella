@@ -12,7 +12,7 @@ use cella_orchestrator::tool_install::ToolName;
 /// are hidden. Specify tool names or `--all` for non-interactive use.
 #[derive(Args)]
 pub struct InstallArgs {
-    /// Tools to install (`antigravity`, `claude-code`, `codex`, `gemini`, `nvim`, `tmux`).
+    /// Tools to install (`antigravity`, `claude-code`, `codex`, `gemini`, `gemini-api`, `nvim`, `tmux`).
     pub tools: Vec<String>,
 
     /// Install all available tools.
@@ -285,6 +285,7 @@ fn load_settings_with_version(
                 ToolName::ClaudeCode => settings.tools.claude_code.version = ver.to_string(),
                 ToolName::Codex => settings.tools.codex.version = ver.to_string(),
                 ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
+                ToolName::GeminiApi => settings.tools.gemini_api.version = ver.to_string(),
                 ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
                 ToolName::Antigravity | ToolName::Tmux => {
                     unreachable!("validated in validate_version_flag")
@@ -417,6 +418,44 @@ mod tests {
             err.to_string(),
             "antigravity does not support --version (the CLI updates itself)"
         );
+    }
+
+    #[test]
+    fn install_gemini_api_version_flag_overrides_settings() {
+        use clap::Parser;
+
+        let cli =
+            crate::Cli::try_parse_from(["cella", "install", "gemini-api", "--version", "v0.7.0"])
+                .unwrap();
+        let crate::commands::Command::Install(args) = cli.command else {
+            panic!("expected install subcommand");
+        };
+        validate_version_flag(&args.tools, args.all).unwrap();
+        let tools = resolve_tool_args(&args.tools, &[]).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let container = cella_backend::ContainerInfo {
+            id: "test-container".to_string(),
+            name: "test-container".to_string(),
+            state: cella_backend::ContainerState::Running,
+            exit_code: None,
+            labels: [(
+                "dev.cella.workspace_path".to_string(),
+                workspace.path().display().to_string(),
+            )]
+            .into(),
+            config_hash: None,
+            ports: vec![],
+            created_at: None,
+            started_at: None,
+            container_user: None,
+            image: None,
+            mounts: vec![],
+            backend: cella_backend::BackendKind::Docker,
+        };
+
+        let settings = load_settings_with_version(&container, args.version.as_deref(), &tools);
+
+        assert_eq!(settings.tools.gemini_api.version, "v0.7.0");
     }
 
     #[test]
