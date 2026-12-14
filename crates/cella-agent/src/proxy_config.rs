@@ -178,7 +178,7 @@ impl AgentProxyConfig {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let _ = writeln!(file, "{timestamp}\t{entry}");
+        let _ = file.write_all(format!("{timestamp}\t{entry}\n").as_bytes());
     }
 
     /// Returns `true` the first time a domain is seen (caller should log the warning).
@@ -495,9 +495,23 @@ mod tests {
         config.log_blocked("two.example", "/two", "second");
 
         let log = std::fs::read_to_string(path).unwrap();
-        assert!(log.starts_with("existing\n"));
-        assert!(log.contains("\tBLOCKED\tone.example\t/\tfirst"));
-        assert!(log.contains("\tBLOCKED\ttwo.example\t/two\tsecond"));
+        assert!(log.ends_with('\n'), "{log:?}");
+        let mut lines = log.lines();
+        assert_eq!(lines.next(), Some("existing"));
+        let entries: Vec<&str> = lines
+            .map(|line| {
+                let (timestamp, entry) = line.split_once('\t').unwrap();
+                timestamp.parse::<u64>().unwrap();
+                entry
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                "BLOCKED\tone.example\t/\tfirst",
+                "BLOCKED\ttwo.example\t/two\tsecond"
+            ]
+        );
     }
 
     #[test]
