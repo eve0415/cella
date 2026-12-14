@@ -1,7 +1,6 @@
 //! Tool installation helpers for dev container tools.
 //!
-//! Centralizes install logic for all tools (Claude Code, Codex, Gemini, nvim,
-//! tmux) so both `cella up` and `cella install` share the same code paths.
+//! Centralizes install logic so both `cella up` and `cella install` share the same code paths.
 
 mod pkg;
 
@@ -28,6 +27,7 @@ type ProbedEnv = HashMap<String, String>;
 /// Identifies an installable tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolName {
+    Antigravity,
     ClaudeCode,
     Codex,
     Gemini,
@@ -37,6 +37,7 @@ pub enum ToolName {
 
 impl ToolName {
     pub const ALL: &[Self] = &[
+        Self::Antigravity,
         Self::ClaudeCode,
         Self::Codex,
         Self::Gemini,
@@ -46,6 +47,7 @@ impl ToolName {
 
     pub fn from_config_name(name: &str) -> Option<Self> {
         match name {
+            "antigravity" => Some(Self::Antigravity),
             "claude-code" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
@@ -57,6 +59,7 @@ impl ToolName {
 
     pub const fn config_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "antigravity",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
@@ -67,6 +70,7 @@ impl ToolName {
 
     pub const fn binary_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "agy",
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
             Self::Gemini => "gemini",
@@ -77,6 +81,7 @@ impl ToolName {
 
     pub const fn display_name(self) -> &'static str {
         match self {
+            Self::Antigravity => "Antigravity CLI",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
             Self::Gemini => "Gemini CLI",
@@ -88,6 +93,7 @@ impl ToolName {
     /// Map a binary name (as typed by the user) to a `ToolName`.
     pub fn from_binary_name(name: &str) -> Option<Self> {
         match name {
+            "agy" => Some(Self::Antigravity),
             "claude" => Some(Self::ClaudeCode),
             "codex" => Some(Self::Codex),
             "gemini" => Some(Self::Gemini),
@@ -110,7 +116,7 @@ pub fn resolve_tool_names(names: &[String]) -> Vec<ToolName> {
         .iter()
         .filter_map(|name| {
             ToolName::from_config_name(name).or_else(|| {
-                warn!("Unknown tool name in install list: {name:?} (valid: claude-code, codex, gemini, nvim, tmux)");
+                warn!("Unknown tool name in install list: {name:?} (valid: antigravity, claude-code, codex, gemini, nvim, tmux)");
                 None
             })
         })
@@ -126,6 +132,11 @@ pub async fn is_tool_installed(
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
     match tool {
+        ToolName::Antigravity => {
+            probe_native_tool_version(client, container_id, remote_user, tool, probed_env)
+                .await
+                .is_ok_and(|result| result.exit_code == 0)
+        }
         ToolName::ClaudeCode => {
             is_claude_code_installed(client, container_id, remote_user, "latest", probed_env).await
         }
@@ -420,6 +431,26 @@ async fn npm_available_on_path(
         .is_ok_and(|r| r.exit_code == 0)
 }
 
+async fn probe_native_tool_version(
+    client: &dyn ContainerBackend,
+    container_id: &str,
+    remote_user: &str,
+    tool: ToolName,
+    probed_env: Option<&ProbedEnv>,
+) -> Result<ExecResult, BackendError> {
+    client
+        .exec_command(
+            container_id,
+            &ExecOptions {
+                cmd: tool_shell_cmd(probed_env, &format!("{} --version", tool.binary_name())),
+                user: Some(remote_user.to_string()),
+                env: tool_exec_env(probed_env),
+                working_dir: None,
+            },
+        )
+        .await
+}
+
 // ── Claude Code ──────────────────────────────────────────────────────────────
 
 /// Check if Claude Code is already installed at the desired version.
@@ -431,17 +462,14 @@ pub async fn is_claude_code_installed(
     version: &str,
     probed_env: Option<&ProbedEnv>,
 ) -> bool {
-    let version_check = client
-        .exec_command(
-            container_id,
-            &ExecOptions {
-                cmd: tool_shell_cmd(probed_env, "claude --version"),
-                user: Some(remote_user.to_string()),
-                env: tool_exec_env(probed_env),
-                working_dir: None,
-            },
-        )
-        .await;
+    let version_check = probe_native_tool_version(
+        client,
+        container_id,
+        remote_user,
+        ToolName::ClaudeCode,
+        probed_env,
+    )
+    .await;
 
     if let Ok(result) = &version_check
         && result.exit_code == 0
@@ -547,6 +575,46 @@ pub async fn run_claude_install(
             stdout: String::new(),
             stderr: e.to_string(),
         })
+}
+
+// ── Antigravity CLI ──────────────────────────────────────────────────────────
+
+async fn install_antigravity(ctx: &InstallCtx<'_>) -> Option<ExecResult> {
+    if is_tool_installed(
+        ctx.client,
+        ctx.container_id,
+        ctx.remote_user,
+        ToolName::Antigravity,
+        ctx.probed_env,
+    )
+    .await
+    {
+        debug!("Antigravity CLI install skipped (already installed)");
+        return None;
+    }
+
+    Some(
+        ctx.client
+            .exec_command(
+                ctx.container_id,
+                &ExecOptions {
+                    cmd: vec![
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
+                    ],
+                    user: Some(ctx.remote_user.to_string()),
+                    env: tool_exec_env(ctx.probed_env),
+                    working_dir: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| ExecResult {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: error.to_string(),
+            }),
+    )
 }
 
 // ── npm tool helpers ─────────────────────────────────────────────────────────
@@ -2215,7 +2283,7 @@ pub struct InstallSpec<'a> {
 /// setup begins, eliminating apt lock races between parallel branches.
 /// Claude Code (curl-based) runs in parallel with npm-based tools (Codex,
 /// Gemini). Codex and Gemini run sequentially to avoid npm global lock
-/// contention. Nvim and tmux run in parallel with the other branches.
+/// contention. Antigravity CLI, nvim, and tmux run in parallel with the other branches.
 ///
 /// Returns the number of tools that failed to install.
 pub async fn install_tools(
@@ -2260,6 +2328,7 @@ pub async fn install_tools(
 
     let phase = progress.phase("Installing tools...");
 
+    let antigravity_branch = install_antigravity_branch(&ctx, &phase, has(ToolName::Antigravity));
     let claude_branch =
         install_claude_branch(&ctx, &phase, settings, has(ToolName::ClaudeCode), is_alpine);
     let npm_branch = install_npm_branch(
@@ -2290,9 +2359,15 @@ pub async fn install_tools(
         verify_tmux(client, container_id),
     );
 
-    let (c, n, nv, t) = tokio::join!(claude_branch, npm_branch, nvim_branch, tmux_branch);
+    let (a, c, n, nv, t) = tokio::join!(
+        antigravity_branch,
+        claude_branch,
+        npm_branch,
+        nvim_branch,
+        tmux_branch
+    );
     phase.finish();
-    c + n + nv + t
+    a + c + n + nv + t
 }
 
 /// Detect the container's package manager and batch-install all system
@@ -2348,6 +2423,19 @@ async fn install_system_packages(
         };
 
     (is_alpine, node_available)
+}
+
+async fn install_antigravity_branch(
+    ctx: &InstallCtx<'_>,
+    phase: &cella_backend::progress::PhaseHandle,
+    requested: bool,
+) -> usize {
+    if !requested {
+        return 0;
+    }
+    let step = phase.step("Antigravity CLI");
+    let result = install_antigravity(ctx).await;
+    usize::from(!verified_install_step(ctx, "agy", result, step).await)
 }
 
 async fn install_claude_branch(
@@ -2635,12 +2723,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_all_has_five_entries() {
-        assert_eq!(ToolName::ALL.len(), 5);
+    fn tool_name_all_has_six_entries() {
+        assert_eq!(ToolName::ALL.len(), 6);
     }
 
     #[test]
     fn tool_name_display() {
+        assert_eq!(ToolName::Antigravity.to_string(), "Antigravity CLI");
         assert_eq!(ToolName::ClaudeCode.to_string(), "Claude Code");
         assert_eq!(ToolName::Nvim.to_string(), "nvim");
     }
@@ -2648,6 +2737,18 @@ mod tests {
     #[test]
     fn tool_name_binary_name_claude_maps_to_claude() {
         assert_eq!(ToolName::ClaudeCode.binary_name(), "claude");
+    }
+
+    #[test]
+    fn tool_name_antigravity_maps_to_agy() {
+        assert_eq!(
+            ToolName::from_config_name("antigravity"),
+            Some(ToolName::Antigravity)
+        );
+        assert_eq!(
+            ToolName::from_binary_name("agy"),
+            Some(ToolName::Antigravity)
+        );
     }
 
     #[test]
@@ -3846,6 +3947,65 @@ exit 1
             ])
         );
         assert_eq!(calls[0].user.as_deref(), Some("vscode"));
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_runs_native_installer_as_remote_user() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(127)), Ok(ok_exit(0))]);
+        let env = ProbedEnv::from([
+            ("PATH".to_string(), "/opt/tools/bin:/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/vscode".to_string()),
+        ]);
+        let ctx = InstallCtx {
+            client: &backend,
+            container_id: "test-container",
+            remote_user: "vscode",
+            shell: "bash",
+            probed_env: Some(&env),
+            fallback_bin_dir: None,
+        };
+
+        let result = install_antigravity(&ctx)
+            .await
+            .expect("installer should run");
+
+        assert_eq!(result.exit_code, 0);
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].cmd, ["sh", "-c", "agy --version"]);
+        assert_eq!(calls[0].user.as_deref(), Some("vscode"));
+        assert_eq!(
+            calls[1].cmd,
+            [
+                "sh",
+                "-c",
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            ]
+        );
+        assert_eq!(calls[1].user.as_deref(), Some("vscode"));
+        assert_eq!(
+            calls[1].env,
+            Some(vec![
+                "PATH=/opt/tools/bin:/usr/bin".to_string(),
+                "HOME=/home/vscode".to_string()
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn install_antigravity_skips_when_installed() {
+        let backend = MockBackend::new(vec![Ok(ok_exit(0))]);
+        let ctx = InstallCtx {
+            client: &backend,
+            container_id: "test-container",
+            remote_user: "vscode",
+            shell: "bash",
+            probed_env: None,
+            fallback_bin_dir: None,
+        };
+
+        assert!(install_antigravity(&ctx).await.is_none());
+        assert_eq!(backend.calls().len(), 1);
     }
 
     #[tokio::test]

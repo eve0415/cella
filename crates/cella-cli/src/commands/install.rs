@@ -12,7 +12,7 @@ use cella_orchestrator::tool_install::ToolName;
 /// are hidden. Specify tool names or `--all` for non-interactive use.
 #[derive(Args)]
 pub struct InstallArgs {
-    /// Tools to install (e.g. `claude-code`, `codex`, `gemini`, `nvim`, `tmux`).
+    /// Tools to install (`antigravity`, `claude-code`, `codex`, `gemini`, `nvim`, `tmux`).
     pub tools: Vec<String>,
 
     /// Install all available tools.
@@ -50,8 +50,8 @@ pub struct InstallArgs {
 impl InstallArgs {
     pub async fn execute(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Validate flag combinations before any I/O
-        if let Some(ref ver) = self.version {
-            validate_version_flag(ver, &self.tools, self.all)?;
+        if self.version.is_some() {
+            validate_version_flag(&self.tools, self.all)?;
         }
 
         let client = self.backend.resolve_client().await?;
@@ -286,7 +286,9 @@ fn load_settings_with_version(
                 ToolName::Codex => settings.tools.codex.version = ver.to_string(),
                 ToolName::Gemini => settings.tools.gemini.version = ver.to_string(),
                 ToolName::Nvim => settings.tools.nvim.version = ver.to_string(),
-                ToolName::Tmux => unreachable!("validated in validate_version_flag"),
+                ToolName::Antigravity | ToolName::Tmux => {
+                    unreachable!("validated in validate_version_flag")
+                }
             }
         }
     }
@@ -294,7 +296,6 @@ fn load_settings_with_version(
 }
 
 fn validate_version_flag(
-    _version: &str,
     tools: &[String],
     all: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -311,12 +312,15 @@ fn validate_version_flag(
     let Some(tool) = ToolName::from_config_name(name) else {
         return Err(format!("Unknown tool: {name}").into());
     };
-    if tool == ToolName::Tmux {
-        return Err(
-            "tmux does not support --version (installed via system package manager)".into(),
-        );
+    match tool {
+        ToolName::Antigravity => {
+            Err("antigravity does not support --version (the CLI updates itself)".into())
+        }
+        ToolName::Tmux => {
+            Err("tmux does not support --version (installed via system package manager)".into())
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -381,33 +385,43 @@ mod tests {
     #[test]
     fn validate_version_single_tool_ok() {
         let tools = vec!["claude-code".to_string()];
-        assert!(validate_version_flag("1.0.0", &tools, false).is_ok());
+        assert!(validate_version_flag(&tools, false).is_ok());
     }
 
     #[test]
     fn validate_version_rejects_all() {
         let tools = vec!["claude-code".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, true).unwrap_err();
+        let err = validate_version_flag(&tools, true).unwrap_err();
         assert!(err.to_string().contains("--all"));
     }
 
     #[test]
     fn validate_version_rejects_multiple_tools() {
         let tools = vec!["claude-code".to_string(), "codex".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, false).unwrap_err();
+        let err = validate_version_flag(&tools, false).unwrap_err();
         assert!(err.to_string().contains("single tool"));
     }
 
     #[test]
     fn validate_version_rejects_tmux() {
         let tools = vec!["tmux".to_string()];
-        let err = validate_version_flag("1.0.0", &tools, false).unwrap_err();
+        let err = validate_version_flag(&tools, false).unwrap_err();
         assert!(err.to_string().contains("tmux"));
     }
 
     #[test]
+    fn validate_version_rejects_antigravity() {
+        let tools = vec!["antigravity".to_string()];
+        let err = validate_version_flag(&tools, false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "antigravity does not support --version (the CLI updates itself)"
+        );
+    }
+
+    #[test]
     fn validate_version_rejects_no_tools() {
-        let err = validate_version_flag("1.0.0", &[], false).unwrap_err();
+        let err = validate_version_flag(&[], false).unwrap_err();
         assert!(err.to_string().contains("requires"));
     }
 }
