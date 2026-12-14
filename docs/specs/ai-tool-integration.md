@@ -158,7 +158,7 @@ Because that check cannot tell a redirected binary from a same-named one already
 **Gemini API CLI** runs the vendor installer as root and installs `gemini-api` into `/usr/local/bin`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin bash
+curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash
 curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash
 ```
 
@@ -424,7 +424,7 @@ When `--version` is specified, the CLI skips the initial installed-tool filter. 
 
 For npm-based tools (Codex, Gemini), `"latest"` resolves to whatever version npm's registry returns for `npm install -g <package>` (no `@version` suffix). For Claude Code, `"latest"` and `"stable"` are passed directly to the native installer script. For Neovim, `"stable"` and `"nightly"` map to the corresponding GitHub release tags.
 
-For Gemini API CLI, the vendor script resolves the latest GitHub release when `GEMINI_VERSION` is omitted.
+For Gemini API CLI, cella passes `GEMINI_VERSION=latest` and the vendor script resolves it to the latest GitHub release. cella always sets `GEMINI_VERSION`, so a value inherited from the container environment cannot select the release.
 
 ### Pinned Version Behavior
 

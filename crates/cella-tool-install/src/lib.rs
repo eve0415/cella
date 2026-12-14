@@ -716,8 +716,9 @@ async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecR
         return None;
     }
 
-    let version_env = if version == "latest" {
-        String::new()
+    // Always set GEMINI_VERSION so a value inherited from the container env cannot pick the release.
+    let tag = if version == "latest" {
+        "latest".to_string()
     } else {
         // Only interpolate characters allowed in a semver tag into the root shell.
         let Some(pin) = gemini_api_pin(version) else {
@@ -725,10 +726,10 @@ async fn install_gemini_api(ctx: &InstallCtx<'_>, version: &str) -> Option<ExecR
                 "invalid Gemini API CLI version {version:?}"
             )));
         };
-        format!("GEMINI_VERSION=v{pin} ")
+        format!("v{pin}")
     };
     let command = format!(
-        "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin {version_env}bash"
+        "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash"
     );
 
     let result = ctx
@@ -4196,27 +4197,27 @@ exit 1
 
     #[tokio::test]
     async fn install_gemini_api_runs_vendor_installer_as_root() {
-        for (version, probe, version_env, wire, reprobe) in [
+        for (version, probe, tag, wire, reprobe) in [
             (
                 "latest",
                 ok_exit(127),
-                "",
+                "latest",
                 Some(
-                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin bash",
+                    "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=latest bash",
                 ),
                 None,
             ),
             (
                 "0.5.1",
                 ok_stdout(0, GEMINI_API_0_5_10_JSON),
-                "GEMINI_VERSION=v0.5.1 ",
+                "v0.5.1",
                 None,
                 Some(ok_stdout(0, GEMINI_API_0_5_1_JSON)),
             ),
             (
                 "0.7.0",
                 ok_exit(127),
-                "GEMINI_VERSION=v0.7.0 ",
+                "v0.7.0",
                 Some(
                     "curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION=v0.7.0 bash",
                 ),
@@ -4225,7 +4226,7 @@ exit 1
             (
                 "v0.7.0",
                 ok_exit(127),
-                "GEMINI_VERSION=v0.7.0 ",
+                "v0.7.0",
                 None,
                 Some(ok_stdout(0, GEMINI_API_0_7_0_JSON)),
             ),
@@ -4249,7 +4250,7 @@ exit 1
             );
             assert_eq!(calls[0].user.as_deref(), Some("vscode"));
             let command = format!(
-                "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin {version_env}bash"
+                "curl -fsSL {GEMINI_API_INSTALL_SCRIPT} | GEMINI_INSTALL_DIR=/usr/local/bin GEMINI_VERSION={tag} bash"
             );
             assert_eq!(
                 calls[1].cmd,
