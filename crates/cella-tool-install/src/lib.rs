@@ -2432,7 +2432,7 @@ fn render_failure_reason(install_result: Option<&ExecResult>, reason: &str) -> S
                 r.stderr.trim(),
             );
             let head = r.stderr.lines().next().unwrap_or("").trim();
-            let head = if head.len() > 200 { &head[..200] } else { head };
+            let head = &head[..head.floor_char_boundary(200)];
             if head.is_empty() {
                 format!("installer exit {} — {reason}", r.exit_code)
             } else {
@@ -5077,6 +5077,22 @@ exit 1
     //   1. `<shell> -lc "command -v <binary>"` (must match cella exec wrap)
     //   2. an alias/function-bypassing `-lc` probe if 1 answers a non-path
     //   3. the same pair under `-lic` if no executable was found under `-lc`
+
+    #[test]
+    fn render_failure_reason_truncates_stderr_on_a_char_boundary() {
+        for (stderr, head) in [
+            // `é` spans bytes 199 and 200, so a cut at byte 200 would split it.
+            (format!("{}é tail\n", "a".repeat(199)), "a".repeat(199)),
+            (format!("{}bc\n", "a".repeat(200)), "a".repeat(200)),
+            ("a".repeat(200), "a".repeat(200)),
+        ] {
+            assert_eq!(
+                render_failure_reason(Some(&fail_exit(1, &stderr)), "installer exited non-zero"),
+                format!("installer exit 1: {head} — installer exited non-zero"),
+                "{stderr:?}"
+            );
+        }
+    }
 
     fn ok_stdout(code: i64, stdout: &str) -> ExecResult {
         ExecResult {
