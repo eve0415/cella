@@ -1,5 +1,5 @@
 //! Reconnecting wrapper around [`ControlClient`] that retries initial connection
-//! and transparently reconnects on TCP drops.
+//! and is given a new connection by a background task when the old one drops.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -10,7 +10,7 @@ use cella_protocol::{AgentMessage, DaemonHello, DaemonMessage};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::control::ControlClient;
+use crate::control::{ControlClient, DAEMON_REPLY_TIMEOUT, with_timeout};
 
 /// Interval between connection attempts during initial retry and reconnection.
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
@@ -28,7 +28,7 @@ const SLOW_BACKOFF: Duration = Duration::from_mins(1);
 const BASE_BACKOFF: Duration = Duration::from_secs(2);
 
 /// A wrapper around [`ControlClient`] that retries the initial connection and
-/// attempts a single reconnect when a send or receive fails.
+/// outlives the connections after it.
 ///
 /// The daemon may not have started yet when the agent starts, so
 /// `connect_with_retry` blocks until the TCP handshake succeeds. Giving up
@@ -36,9 +36,12 @@ const BASE_BACKOFF: Duration = Duration::from_secs(2);
 /// seconds-to-minutes later and the agent needs to pick that up without
 /// external intervention.
 ///
-/// Once connected, any I/O failure on `send` triggers a single reconnect
-/// attempt. If reconnection succeeds the `reconnected` flag is set so callers
-/// (e.g. the port watcher) can re-report state.
+/// A failure on an established connection drops it and is returned. Only
+/// [`spawn_background_reconnect`] replaces it: the daemon sends tunnel requests
+/// to whichever connection shook hands last, so two attempts racing each other
+/// could leave the agent holding one the daemon no longer uses. After a
+/// replacement the `reconnected` flag is set so callers (e.g. the port watcher)
+/// can re-report state.
 pub struct ReconnectingClient {
     addr: String,
     container_name: String,
@@ -142,13 +145,6 @@ impl ReconnectingClient {
         }
     }
 
-    /// Check if the given daemon info matches the current connection params.
-    fn matches_current(&self, info: &crate::control::DaemonAddrInfo) -> bool {
-        let addr_matches = info.addr == self.addr;
-        let token_matches = info.token == self.auth_token;
-        addr_matches && token_matches
-    }
-
     /// Returns and clears the `reconnected` flag.
     ///
     /// When a reconnection succeeds the flag is set to `true`. Callers should
@@ -156,6 +152,11 @@ impl ReconnectingClient {
     /// listeners) needs to be re-reported to the daemon.
     pub fn take_reconnected(&mut self) -> bool {
         std::mem::take(&mut self.reconnected)
+    }
+
+    /// Whether there is no live connection to the daemon.
+    pub fn is_disconnected(&self) -> bool {
+        self.inner.as_ref().is_none_or(ControlClient::is_closed)
     }
 
     /// Return connection parameters for use by a background reconnection task.
@@ -193,116 +194,52 @@ impl ReconnectingClient {
         self.tunnel_config = tunnel_config;
     }
 
-    /// Send a message, attempting a single reconnect on failure.
+    /// Send a message, dropping the connection if it cannot be sent.
     ///
     /// # Errors
     ///
-    /// Returns [`CellaPortError::ControlSocket`] if both the original send and
-    /// the reconnect attempt fail.
+    /// Returns [`CellaPortError::ControlSocket`] if there is no live connection
+    /// or the send does not finish within [`DAEMON_REPLY_TIMEOUT`].
     pub async fn send(&mut self, msg: &AgentMessage) -> Result<(), CellaPortError> {
-        if let Some(ref mut client) = self.inner {
-            match client.send(msg).await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    warn!("Send failed, attempting reconnect: {e}");
-                    self.inner = None;
-                }
+        let sent = match self.inner {
+            Some(ref mut client) if !client.is_closed() => {
+                with_timeout("send to daemon", DAEMON_REPLY_TIMEOUT, client.send(msg)).await
             }
+            _ => Err(not_connected()),
+        };
+        if sent.is_err() {
+            self.inner = None;
         }
-
-        // Attempt a single reconnect.
-        self.try_reconnect().await?;
-
-        // Send on the fresh connection.
-        if let Some(ref mut client) = self.inner {
-            client.send(msg).await
-        } else {
-            Err(CellaPortError::ControlSocket {
-                message: "not connected".to_string(),
-            })
-        }
+        sent
     }
 
-    /// Read a response message from the daemon.
+    /// Send a message the daemon answers, and wait for the answer.
+    ///
+    /// An answer that does not come drops the connection, since a late one
+    /// would be taken for the answer to the next request.
     ///
     /// # Errors
     ///
-    /// Returns [`CellaPortError::ControlSocket`] if the client is disconnected
-    /// or the underlying read fails.
-    pub async fn recv(&mut self) -> Result<DaemonMessage, CellaPortError> {
-        if let Some(ref mut client) = self.inner {
-            client.recv().await
-        } else {
-            Err(CellaPortError::ControlSocket {
-                message: "not connected".to_string(),
-            })
+    /// Returns [`CellaPortError::ControlSocket`] if there is no live connection,
+    /// the send fails, or no answer arrives within [`DAEMON_REPLY_TIMEOUT`].
+    pub async fn request(&mut self, msg: &AgentMessage) -> Result<DaemonMessage, CellaPortError> {
+        self.send(msg).await?;
+        let answer = match self.inner {
+            Some(ref mut client) => {
+                with_timeout("daemon reply", DAEMON_REPLY_TIMEOUT, client.recv()).await
+            }
+            None => Err(not_connected()),
+        };
+        if answer.is_err() {
+            self.inner = None;
         }
+        answer
     }
+}
 
-    /// Attempt a single reconnect to the daemon.
-    ///
-    /// Tries the current address first, then falls back to reading the
-    /// `.daemon_addr` file on the shared volume (which the host CLI
-    /// updates on every `cella up` and daemon restart).
-    async fn try_reconnect(&mut self) -> Result<(), CellaPortError> {
-        // 1. Try the current address
-        match ControlClient::connect(&self.addr, &self.container_name, &self.auth_token, false)
-            .await
-        {
-            Ok((mut client, hello)) => {
-                info!("Reconnected to daemon at {}", self.addr);
-                let tunnel_config = Some(crate::tunnel::TunnelConfig {
-                    daemon_addr: self.addr.clone(),
-                    auth_token: self.auth_token.clone(),
-                });
-                reannounce_config_docs(&mut client, self.reannounce_docs).await;
-                client.start_reader(tunnel_config.clone(), self.claude_apply_tx.clone());
-                self.inner = Some(client);
-                self.daemon_hello = Some(hello);
-                self.reconnected = true;
-                self.tunnel_config = tunnel_config;
-                return Ok(());
-            }
-            Err(e) => {
-                debug!("Reconnect to {} failed: {e}", self.addr);
-            }
-        }
-
-        // 2. Fallback: read updated address from .daemon_addr file
-        if let Some(info) =
-            crate::control::read_daemon_addr_file().filter(|info| !self.matches_current(info))
-        {
-            info!(
-                "Daemon address changed ({} -> {}), trying new address",
-                self.addr, info.addr
-            );
-            match ControlClient::connect(&info.addr, &self.container_name, &info.token, false).await
-            {
-                Ok((mut client, hello)) => {
-                    info!("Reconnected to daemon at {} (from .daemon_addr)", info.addr);
-                    let tunnel_config = Some(crate::tunnel::TunnelConfig {
-                        daemon_addr: info.addr.clone(),
-                        auth_token: info.token.clone(),
-                    });
-                    reannounce_config_docs(&mut client, self.reannounce_docs).await;
-                    client.start_reader(tunnel_config.clone(), self.claude_apply_tx.clone());
-                    self.addr = info.addr;
-                    self.auth_token = info.token;
-                    self.inner = Some(client);
-                    self.daemon_hello = Some(hello);
-                    self.reconnected = true;
-                    self.tunnel_config = tunnel_config;
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("Reconnect to {} (from .daemon_addr) failed: {e}", info.addr);
-                }
-            }
-        }
-
-        Err(CellaPortError::ControlSocket {
-            message: format!("reconnect to {} failed", self.addr),
-        })
+fn not_connected() -> CellaPortError {
+    CellaPortError::ControlSocket {
+        message: "not connected".to_string(),
     }
 }
 
@@ -455,7 +392,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recv_on_disconnected_returns_error() {
+    async fn request_on_disconnected_returns_error() {
         let mut client = ReconnectingClient {
             addr: "127.0.0.1:1".to_string(),
             container_name: "test".to_string(),
@@ -468,7 +405,12 @@ mod tests {
             reannounce_docs: false,
         };
 
-        let result = client.recv().await;
+        let result = client
+            .request(&AgentMessage::Health {
+                uptime_secs: 0,
+                ports_detected: 0,
+            })
+            .await;
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(err_msg.contains("not connected"));
@@ -488,49 +430,6 @@ mod tests {
             reannounce_docs: false,
         };
         assert!(!client.take_reconnected());
-    }
-
-    #[tokio::test]
-    async fn try_reconnect_fails_on_unreachable() {
-        let mut client = ReconnectingClient {
-            addr: "127.0.0.1:1".to_string(),
-            container_name: "test".to_string(),
-            auth_token: "token".to_string(),
-            inner: None,
-            reconnected: false,
-            daemon_hello: None,
-            tunnel_config: None,
-            claude_apply_tx: None,
-            reannounce_docs: false,
-        };
-        let result = client.try_reconnect().await;
-        assert!(result.is_err());
-        assert!(client.inner.is_none());
-        assert!(!client.reconnected);
-    }
-
-    #[tokio::test]
-    async fn send_error_includes_not_connected() {
-        let mut client = ReconnectingClient {
-            addr: "127.0.0.1:1".to_string(),
-            container_name: "test".to_string(),
-            auth_token: "token".to_string(),
-            inner: None,
-            reconnected: false,
-            daemon_hello: None,
-            tunnel_config: None,
-            claude_apply_tx: None,
-            reannounce_docs: false,
-        };
-
-        let msg = AgentMessage::Health {
-            uptime_secs: 10,
-            ports_detected: 3,
-        };
-        let err = client.send(&msg).await.unwrap_err();
-        let msg = format!("{err}");
-        // After failed reconnect, should mention the addr in the error.
-        assert!(msg.contains("127.0.0.1:1") || msg.contains("reconnect") || msg.contains("failed"));
     }
 
     #[test]
