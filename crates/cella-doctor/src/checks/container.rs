@@ -502,7 +502,7 @@ fn grade_probe_answer(
             Severity::Warning,
             format!(
                 "forwards for this container go through the agent tunnel because the daemon \
-                 could not reach its address when it registered: {observed}"
+                 could not reach its address: {observed}"
             ),
             Some(
                 "The forwards work, but this host is not giving the daemon the direct route its \

@@ -268,8 +268,12 @@ async fn handle_probe_container(
         _ => match ip {
             Some(ip) => {
                 let probed = crate::reachability::probe_ip(&ip).await;
-                let corroborated = corroborate(probed, &host_ports, &ctx.forward_health).await;
-                name_the_path(corroborated)
+                if any_detoured(&host_ports, &ctx.forward_health).await {
+                    detoured_verdict(&ip, probed)
+                } else {
+                    let corroborated = corroborate(probed, &host_ports, &ctx.forward_health).await;
+                    name_the_path(corroborated)
+                }
             }
             None => cella_protocol::ContainerProbeResult::Unknown {
                 reason: format!("the daemon has no recorded address for {container_id}"),
@@ -281,6 +285,32 @@ async fn handle_probe_container(
         container_id,
         result,
     }
+}
+
+/// Whether any of these forwards had to leave the direct path for the tunnel.
+async fn any_detoured(
+    host_ports: &[u16],
+    forward_health: &crate::proxy::ForwardHealthTable,
+) -> bool {
+    let health = forward_health.lock().await;
+    host_ports
+        .iter()
+        .any(|port| health.get(port).is_some_and(|state| state.is_detoured()))
+}
+
+/// Report a container whose forwards left the direct path after registration,
+/// with what the probe sees now.
+fn detoured_verdict(
+    ip: &str,
+    probed: cella_protocol::ContainerProbeResult,
+) -> cella_protocol::ContainerProbeResult {
+    use cella_protocol::ContainerProbeResult;
+    let observed = match probed {
+        ContainerProbeResult::Unreachable { error } => error,
+        ContainerProbeResult::Unknown { reason } => reason,
+        _ => format!("a connection to {ip} failed, although it answers now"),
+    };
+    ContainerProbeResult::SwitchedToTunnel { observed }
 }
 
 fn no_direct_path_to_test() -> cella_protocol::ContainerProbeResult {
@@ -685,6 +715,7 @@ async fn preload_numeric_forward(
             crate::proxy::ProxyStartTarget::DirectIp {
                 ip: ip.to_string(),
                 port,
+                container_name: Some(container_name.to_string()),
             }
         } else {
             warn!("No container IP for direct proxy, skipping forwardPort {port}");
@@ -1142,6 +1173,20 @@ mod tests {
             result,
             cella_protocol::ContainerProbeResult::Reachable { .. }
         ));
+    }
+
+    #[test]
+    fn a_detoured_container_reports_what_the_probe_saw() {
+        use cella_protocol::ContainerProbeResult;
+        let silent = ContainerProbeResult::Unknown {
+            reason: "did not answer".to_string(),
+        };
+        let ContainerProbeResult::SwitchedToTunnel { observed } =
+            detoured_verdict("172.20.0.5", silent)
+        else {
+            panic!("a silent probe must not hide forwards that left the direct path");
+        };
+        assert_eq!(observed, "did not answer");
     }
 
     /// Register one container and answer a probe for it, without going near a

@@ -1,9 +1,10 @@
 //! TCP proxy implementation for forwarding host ports to container ports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
 
 use cella_protocol::{DaemonMessage, ForwardHealth};
 use tokio::io::{AsyncWriteExt, copy_bidirectional};
@@ -12,7 +13,18 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use crate::control_server::ContainerHandle;
-use crate::tunnel::TunnelBroker;
+use crate::tunnel::{TunnelBroker, TunnelStream};
+
+/// How long a direct dial may go unanswered before the path counts as broken.
+///
+/// A container on a local bridge answers within milliseconds, so this leaves
+/// room for one retransmitted SYN. Without a bound of its own the dial waits
+/// for the operating system's, 75 seconds on macOS, while the client sees an
+/// accepted connection that says nothing.
+const DIRECT_DIAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the agent has to deliver a requested tunnel.
+const TUNNEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Commands for the proxy coordinator.
 pub enum ProxyCommand {
@@ -31,7 +43,15 @@ pub enum ProxyCommand {
 #[derive(Debug, Clone)]
 pub enum ProxyStartTarget {
     /// Connect directly to an `IP:port` (`OrbStack`, Linux native).
-    DirectIp { ip: String, port: u16 },
+    ///
+    /// `container_name` names the container whose agent carries the connection
+    /// when the address turns out not to be reachable. `None` means there is no
+    /// agent to fall back to.
+    DirectIp {
+        ip: String,
+        port: u16,
+        container_name: Option<String>,
+    },
     /// Tunnel through the agent via a reverse TCP connection.
     ///
     /// `target_host` overrides the hostname the agent connects to inside the
@@ -58,13 +78,27 @@ impl ProxyHandle {
 }
 
 /// Shared state needed by the proxy coordinator for tunnel mode.
+#[derive(Clone)]
 pub struct ProxyCoordinatorContext {
     pub tunnel_broker: Arc<TunnelBroker>,
     pub container_handles: Arc<Mutex<HashMap<String, ContainerHandle>>>,
 }
 
+/// Container addresses a direct dial could not reach while the agent tunnel
+/// could, shared by every forward so that only the first connection to an
+/// address waits out [`DIRECT_DIAL_TIMEOUT`].
+type DetouredAddrs = Arc<Mutex<HashSet<String>>>;
+
+/// The agent tunnel a direct forward falls back to.
+#[derive(Clone)]
+struct Detour {
+    container_name: String,
+    ctx: ProxyCoordinatorContext,
+    addrs: DetouredAddrs,
+}
+
 /// How a forward reaches the container.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum DialPath {
     /// Straight to the container's own address.
     #[default]
@@ -88,12 +122,15 @@ pub fn new_health_table() -> ForwardHealthTable {
 enum LastOutcome {
     /// Nothing has used the forward yet.
     Untried = 0,
-    /// The connection reached the container.
+    /// The connection reached the container at its own address.
     Delivered = 1,
     /// The path carried the attempt, but nothing was listening behind it.
     NotListening = 2,
     /// The path itself could not carry the attempt.
     PathBroken = 3,
+    /// The agent tunnel carried the connection, which does not say whether a
+    /// service answered behind it.
+    Tunnelled = 4,
 }
 
 impl LastOutcome {
@@ -102,6 +139,7 @@ impl LastOutcome {
             1 => Self::Delivered,
             2 => Self::NotListening,
             3 => Self::PathBroken,
+            4 => Self::Tunnelled,
             _ => Self::Untried,
         }
     }
@@ -154,6 +192,12 @@ impl DialFailureState {
         matches!(self.path, DialPath::Direct) && self.last_outcome() == LastOutcome::PathBroken
     }
 
+    /// Whether the agent tunnel carried the last connection of this direct
+    /// forward, because the container's address could not be reached.
+    pub fn is_detoured(&self) -> bool {
+        self.path == DialPath::Direct && self.last_outcome() == LastOutcome::Tunnelled
+    }
+
     /// What connections through this forward last did.
     ///
     /// Only a direct dial can report delivery. On the tunnel the agent opens
@@ -165,17 +209,19 @@ impl DialFailureState {
             // A service that is not running is not a broken forward, so it is
             // reported as neither delivering nor failing.
             LastOutcome::PathBroken => ForwardHealth::Failing,
-            LastOutcome::Delivered if matches!(self.path, DialPath::Direct) => {
-                ForwardHealth::Delivering
-            }
+            LastOutcome::Delivered => ForwardHealth::Delivering,
             _ => ForwardHealth::Unknown,
         }
     }
 
-    /// Re-arm after a connection succeeds, so a relapse is explained again.
-    fn clear(&self) {
-        self.last_outcome
-            .store(LastOutcome::Delivered as u8, Ordering::Relaxed);
+    /// Record a connection that `via` carried, and re-arm so that a relapse is
+    /// explained again.
+    fn delivered(&self, via: DialPath) {
+        let outcome = match via {
+            DialPath::Direct => LastOutcome::Delivered,
+            DialPath::Tunnel => LastOutcome::Tunnelled,
+        };
+        self.last_outcome.store(outcome as u8, Ordering::Relaxed);
         self.reported.store(false, Ordering::Relaxed);
         self.diagnosed.store(false, Ordering::Relaxed);
     }
@@ -245,8 +291,8 @@ fn report_dial_failure(
         DialReport::Diagnose => match path {
             DialPath::Direct => warn!(
                 "Proxy connect to {target}:{port} failed: {e}. This host cannot open a \
-                 connection to the container, so every forwarded port for it will fail the \
-                 same way. Check that the container runtime still routes to it, and that no \
+                 connection to the container's address, so its forwards depend on the agent \
+                 tunnel. Check that the container runtime still routes to it, and that no \
                  firewall or network policy blocks the cella daemon specifically."
             ),
             DialPath::Tunnel => warn!(
@@ -260,11 +306,93 @@ fn report_dial_failure(
     }
 }
 
+/// Bound a direct dial by [`DIRECT_DIAL_TIMEOUT`].
+async fn bounded_dial<T>(dial: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(DIRECT_DIAL_TIMEOUT, dial)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer within {}s", DIRECT_DIAL_TIMEOUT.as_secs()),
+            ))
+        })
+}
+
+/// Relay one connection to the container's address, or through its agent when
+/// that address cannot be reached.
+///
+/// Registration probes the address once and keeps the direct path unless the
+/// probe is refused outright, so a host policy that drops the daemon's packets
+/// in silence, or an address the container has since lost, only shows here.
+///
+/// `dial` connects to `ip:port` and is not polled when the tunnel is taken
+/// without trying the address.
+async fn relay_direct(
+    inbound: &mut TcpStream,
+    ip: &str,
+    port: u16,
+    detour: Option<&Detour>,
+    state: &DialFailureState,
+    dial: impl Future<Output = io::Result<TcpStream>>,
+) {
+    if let Some(detour) = detour
+        && detour.addrs.lock().await.contains(ip)
+    {
+        relay_detoured(inbound, ip, port, detour, state).await;
+        return;
+    }
+
+    match bounded_dial(dial).await {
+        Ok(mut outbound) => {
+            state.delivered(DialPath::Direct);
+            let _ = copy_bidirectional(inbound, &mut outbound).await;
+        }
+        Err(e) => {
+            report_dial_failure(state, DialPath::Direct, ip, port, &e);
+            match detour {
+                Some(detour) if breaks_path(DialPath::Direct, e.kind()) => {
+                    relay_detoured(inbound, ip, port, detour, state).await;
+                }
+                _ => {
+                    let _ = inbound.shutdown().await;
+                }
+            }
+        }
+    }
+}
+
+/// Relay one connection of a direct forward through the container's agent.
+///
+/// The address is remembered only once the tunnel has carried a connection, and
+/// forgotten when the tunnel fails, so a container whose agent is gone has its
+/// address tried again.
+async fn relay_detoured(
+    inbound: &mut TcpStream,
+    ip: &str,
+    port: u16,
+    detour: &Detour,
+    state: &DialFailureState,
+) {
+    match open_tunnel(&detour.container_name, port, None, &detour.ctx).await {
+        Ok(mut tunnel) => {
+            state.delivered(DialPath::Tunnel);
+            detour.addrs.lock().await.insert(ip.to_string());
+            let _ = copy_bidirectional(inbound, &mut tunnel).await;
+        }
+        Err(e) => {
+            detour.addrs.lock().await.remove(ip);
+            report_dial_failure(state, DialPath::Tunnel, &detour.container_name, port, &e);
+            let _ = inbound.shutdown().await;
+        }
+    }
+}
+
 /// Start a direct-IP TCP proxy from `host_port` to the given `IP:port`.
 async fn start_direct_proxy(
     host_port: u16,
     ip: String,
     port: u16,
+    detour: Option<Detour>,
 ) -> Result<ProxyHandle, io::Error> {
     let listener = TcpListener::bind(("127.0.0.1", host_port)).await?;
     debug!("Direct proxy listening on 127.0.0.1:{host_port} -> {ip}:{port}");
@@ -282,20 +410,13 @@ async fn start_direct_proxy(
             };
 
             let ip = ip.clone();
+            let detour = detour.clone();
             let dial_state = Arc::clone(&dial_state);
             debug!("Proxy connection from {peer} on port {host_port}");
 
             tokio::spawn(async move {
-                match TcpStream::connect((ip.as_str(), port)).await {
-                    Ok(mut outbound) => {
-                        dial_state.clear();
-                        let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
-                    }
-                    Err(e) => {
-                        report_dial_failure(&dial_state, DialPath::Direct, &ip, port, &e);
-                        let _ = inbound.shutdown().await;
-                    }
-                }
+                let dial = TcpStream::connect((ip.as_str(), port));
+                relay_direct(&mut inbound, &ip, port, detour.as_ref(), &dial_state, dial).await;
             });
         }
     });
@@ -312,8 +433,7 @@ async fn start_tunnel_proxy(
     container_name: String,
     target_port: u16,
     target_host: Option<String>,
-    broker: Arc<TunnelBroker>,
-    container_handles: Arc<Mutex<HashMap<String, ContainerHandle>>>,
+    ctx: ProxyCoordinatorContext,
 ) -> Result<ProxyHandle, io::Error> {
     let listener = TcpListener::bind(("127.0.0.1", host_port)).await?;
     let host_label = target_host.as_deref().unwrap_or("localhost");
@@ -333,27 +453,32 @@ async fn start_tunnel_proxy(
                 }
             };
 
-            let broker = broker.clone();
-            let handles = container_handles.clone();
+            let ctx = ctx.clone();
             let name = container_name.clone();
             let host = target_host.clone();
             let tunnel_state = Arc::clone(&tunnel_state);
             debug!("Tunnel proxy connection from {peer} on port {host_port}");
 
             tokio::spawn(async move {
-                if let Err(e) = handle_tunnel_proxy_connection(
-                    &mut inbound,
-                    &name,
-                    target_port,
-                    host,
-                    &broker,
-                    &handles,
-                    &tunnel_state,
-                )
-                .await
-                {
-                    report_dial_failure(&tunnel_state, DialPath::Tunnel, &name, target_port, &e);
-                    let _ = inbound.shutdown().await;
+                match open_tunnel(&name, target_port, host, &ctx).await {
+                    Ok(mut tunnel) => {
+                        // The tunnel carried this connection, which is all the
+                        // daemon can see; recording it here rather than after
+                        // relaying means a forward that recovers stops reading
+                        // as failing straight away.
+                        tunnel_state.delivered(DialPath::Tunnel);
+                        let _ = copy_bidirectional(&mut inbound, &mut tunnel).await;
+                    }
+                    Err(e) => {
+                        report_dial_failure(
+                            &tunnel_state,
+                            DialPath::Tunnel,
+                            &name,
+                            target_port,
+                            &e,
+                        );
+                        let _ = inbound.shutdown().await;
+                    }
                 }
             });
         }
@@ -365,19 +490,18 @@ async fn start_tunnel_proxy(
     })
 }
 
-async fn handle_tunnel_proxy_connection(
-    inbound: &mut TcpStream,
+/// Ask a container's agent for a tunnel to `target_port` and wait for it.
+async fn open_tunnel(
     container_name: &str,
     target_port: u16,
     target_host: Option<String>,
-    broker: &TunnelBroker,
-    container_handles: &Arc<Mutex<HashMap<String, ContainerHandle>>>,
-    state: &DialFailureState,
-) -> Result<(), io::Error> {
+    ctx: &ProxyCoordinatorContext,
+) -> Result<TunnelStream, io::Error> {
+    let broker = &ctx.tunnel_broker;
     let (connection_id, rx) = broker.request_tunnel().await;
 
     let agent_tx = {
-        let handles = container_handles.lock().await;
+        let handles = ctx.container_handles.lock().await;
         handles.get(container_name).and_then(|h| h.agent_tx.clone())
     };
 
@@ -389,50 +513,69 @@ async fn handle_tunnel_proxy_connection(
         ));
     };
 
-    if agent_tx
-        .send(DaemonMessage::TunnelRequest {
-            connection_id,
-            target_port,
-            target_host,
-        })
-        .await
-        .is_err()
-    {
-        broker.cancel(connection_id).await;
-        return Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "agent channel closed",
-        ));
-    }
-
-    let tunnel_stream = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
-
-    let mut tunnel = match tunnel_stream {
-        Ok(Ok(stream)) => {
-            // The tunnel carried this connection, which is all the daemon can
-            // see; clearing here rather than after relaying means a forward
-            // that recovers stops reading as failing straight away.
-            state.clear();
-            stream
-        }
-        Ok(Err(_)) => {
-            broker.cancel(connection_id).await;
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "tunnel delivery failed",
-            ));
-        }
-        Err(_) => {
-            broker.cancel(connection_id).await;
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "tunnel request timed out",
-            ));
-        }
+    let request = DaemonMessage::TunnelRequest {
+        connection_id,
+        target_port,
+        target_host,
     };
+    // Queueing counts against the deadline too: the queue is bounded, and an
+    // agent connection that stopped draining it would otherwise hold the client
+    // open for good.
+    let delivered = tokio::time::timeout(TUNNEL_TIMEOUT, async {
+        agent_tx
+            .send(request)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "agent channel closed"))?;
+        rx.await
+            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionRefused, "tunnel delivery failed"))
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "tunnel request timed out",
+        ))
+    });
+    if delivered.is_err() {
+        broker.cancel(connection_id).await;
+    }
+    delivered
+}
 
-    let _ = copy_bidirectional(inbound, &mut tunnel).await;
-    Ok(())
+/// Start the proxy `target` asks for on `host_port`.
+async fn start_proxy(
+    host_port: u16,
+    target: ProxyStartTarget,
+    ctx: Option<&ProxyCoordinatorContext>,
+    detoured: &DetouredAddrs,
+) -> Result<ProxyHandle, io::Error> {
+    match target {
+        ProxyStartTarget::DirectIp {
+            ip,
+            port,
+            container_name,
+        } => {
+            let detour = ctx.zip(container_name).map(|(ctx, container_name)| Detour {
+                container_name,
+                ctx: ctx.clone(),
+                addrs: Arc::clone(detoured),
+            });
+            start_direct_proxy(host_port, ip, port, detour).await
+        }
+        ProxyStartTarget::AgentTunnel {
+            container_name,
+            port,
+            target_host,
+        } => {
+            let Some(ctx) = ctx else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "tunnel proxy not available",
+                ));
+            };
+            start_tunnel_proxy(host_port, container_name, port, target_host, ctx.clone()).await
+        }
+    }
 }
 
 /// Run the proxy coordinator that manages TCP proxy lifecycle.
@@ -444,6 +587,7 @@ pub async fn run_proxy_coordinator(
     health: ForwardHealthTable,
 ) {
     let mut proxies: HashMap<u16, ProxyHandle> = HashMap::new();
+    let detoured = DetouredAddrs::default();
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
@@ -452,33 +596,7 @@ pub async fn run_proxy_coordinator(
                 target,
                 result_tx,
             } => {
-                let result = match target {
-                    ProxyStartTarget::DirectIp { ip, port } => {
-                        start_direct_proxy(host_port, ip, port).await
-                    }
-                    ProxyStartTarget::AgentTunnel {
-                        container_name,
-                        port,
-                        target_host,
-                    } => {
-                        if let Some(ref ctx) = ctx {
-                            start_tunnel_proxy(
-                                host_port,
-                                container_name,
-                                port,
-                                target_host,
-                                ctx.tunnel_broker.clone(),
-                                ctx.container_handles.clone(),
-                            )
-                            .await
-                        } else {
-                            Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                "tunnel proxy not available",
-                            ))
-                        }
-                    }
-                };
+                let result = start_proxy(host_port, target, ctx.as_ref(), &detoured).await;
                 match result {
                     Ok(handle) => {
                         debug!("Started proxy on localhost:{host_port}");
@@ -516,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_proxy_starts_and_stops() {
-        let handle = start_direct_proxy(0, "127.0.0.1".to_string(), 9999)
+        let handle = start_direct_proxy(0, "127.0.0.1".to_string(), 9999, None)
             .await
             .unwrap();
         handle.abort();
@@ -529,6 +647,7 @@ mod tests {
         let target = ProxyStartTarget::DirectIp {
             ip: "10.0.0.5".into(),
             port: 8080,
+            container_name: None,
         };
         let dbg = format!("{target:?}");
         assert!(dbg.contains("10.0.0.5"));
@@ -540,11 +659,12 @@ mod tests {
         let original = ProxyStartTarget::DirectIp {
             ip: "1.2.3.4".into(),
             port: 443,
+            container_name: None,
         };
         let cloned = clone_target(&original);
         assert!(matches!(
             cloned,
-            ProxyStartTarget::DirectIp { ref ip, port: 443 } if ip == "1.2.3.4"
+            ProxyStartTarget::DirectIp { ref ip, port: 443, .. } if ip == "1.2.3.4"
         ));
     }
 
@@ -595,6 +715,7 @@ mod tests {
             target: ProxyStartTarget::DirectIp {
                 ip: "172.17.0.2".into(),
                 port: 8080,
+                container_name: None,
             },
             result_tx: None,
         };
@@ -605,7 +726,7 @@ mod tests {
                 assert_eq!(host_port, 3000);
                 assert!(matches!(
                     target,
-                    ProxyStartTarget::DirectIp { ref ip, port: 8080 } if ip == "172.17.0.2"
+                    ProxyStartTarget::DirectIp { ref ip, port: 8080, .. } if ip == "172.17.0.2"
                 ));
             }
             ProxyCommand::Stop { .. } => panic!("expected Start"),
@@ -625,7 +746,9 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_handle_abort_is_idempotent() {
-        let handle = start_direct_proxy(0, "127.0.0.1".into(), 1).await.unwrap();
+        let handle = start_direct_proxy(0, "127.0.0.1".into(), 1, None)
+            .await
+            .unwrap();
         handle.abort();
     }
 
@@ -633,10 +756,224 @@ mod tests {
 
     #[tokio::test]
     async fn start_direct_proxy_port_zero_binds_random() {
-        let handle = start_direct_proxy(0, "127.0.0.1".into(), 1234)
+        let handle = start_direct_proxy(0, "127.0.0.1".into(), 1234, None)
             .await
             .unwrap();
         handle.abort();
+    }
+
+    // -- relay_direct --
+
+    const CONTAINER_IP: &str = "172.20.0.5";
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    /// A detour through container `c1`, and the requests its agent receives.
+    fn detour_through_agent() -> (Detour, tokio::sync::mpsc::Receiver<DaemonMessage>) {
+        let (agent_tx, agent_rx) = tokio::sync::mpsc::channel(8);
+        let handle = ContainerHandle {
+            container_id: "id1".to_string(),
+            agent_state: Arc::new(crate::control_server::AgentConnectionState::new()),
+            backend_kind: None,
+            docker_host: None,
+            agent_tx: Some(agent_tx),
+            claude_config_sync: false,
+            agent_tx_generation: 1,
+        };
+        let detour = Detour {
+            container_name: "c1".to_string(),
+            ctx: ProxyCoordinatorContext {
+                tunnel_broker: Arc::new(TunnelBroker::new()),
+                container_handles: Arc::new(Mutex::new(HashMap::from([(
+                    "c1".to_string(),
+                    handle,
+                )]))),
+            },
+            addrs: DetouredAddrs::default(),
+        };
+        (detour, agent_rx)
+    }
+
+    /// Answer one tunnel request the way an agent does, with a service that
+    /// sends `reply` and closes. Returns the port it was asked for.
+    async fn serve_one_tunnel(
+        broker: &TunnelBroker,
+        agent_rx: &mut tokio::sync::mpsc::Receiver<DaemonMessage>,
+        reply: &[u8],
+    ) -> u16 {
+        let (mut service, daemon_side) = tcp_pair().await;
+        let Some(DaemonMessage::TunnelRequest {
+            connection_id,
+            target_port,
+            target_host: None,
+        }) = tokio::time::timeout(Duration::from_secs(10), agent_rx.recv())
+            .await
+            .expect("no tunnel was requested")
+        else {
+            panic!("the agent must be asked for a tunnel to its own localhost");
+        };
+        let (reader, writer) = tokio::io::split(daemon_side);
+        let stream = tokio::io::join(tokio::io::BufReader::new(reader), writer);
+        assert!(broker.deliver(connection_id, stream).await);
+        service.write_all(reply).await.unwrap();
+        target_port
+    }
+
+    async fn read_all(mut client: TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        received
+    }
+
+    /// Relay one connection whose dial ends as `dial` does, with an agent that
+    /// serves `hello`, and check that the client got it from the agent.
+    async fn assert_carried_by_the_agent(dial: impl Future<Output = io::Result<TcpStream>>) {
+        let (detour, mut agent_rx) = detour_through_agent();
+        let state = DialFailureState::new(DialPath::Direct);
+        let (client, mut inbound) = tcp_pair().await;
+
+        let ((), port, received) = tokio::join!(
+            async {
+                relay_direct(
+                    &mut inbound,
+                    CONTAINER_IP,
+                    3000,
+                    Some(&detour),
+                    &state,
+                    dial,
+                )
+                .await;
+                drop(inbound);
+            },
+            serve_one_tunnel(&detour.ctx.tunnel_broker, &mut agent_rx, b"hello"),
+            read_all(client),
+        );
+
+        assert_eq!(port, 3000);
+        assert_eq!(received, b"hello");
+        assert!(state.is_detoured());
+        assert_eq!(
+            state.health(),
+            ForwardHealth::Unknown,
+            "a tunnel cannot vouch for delivery, whatever the forward started as"
+        );
+        assert!(detour.addrs.lock().await.contains(CONTAINER_IP));
+    }
+
+    #[tokio::test]
+    async fn a_connection_denied_a_route_goes_through_the_agent() {
+        let denied = io::Error::from(io::ErrorKind::HostUnreachable);
+        assert_carried_by_the_agent(std::future::ready(Err(denied))).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_nobody_answers_goes_through_the_agent_within_its_bound() {
+        let started = tokio::time::Instant::now();
+        assert_carried_by_the_agent(std::future::pending()).await;
+        assert_eq!(started.elapsed(), DIRECT_DIAL_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_detoured_address_is_not_dialled_again() {
+        let (detour, mut agent_rx) = detour_through_agent();
+        detour.addrs.lock().await.insert(CONTAINER_IP.to_string());
+        let state = DialFailureState::new(DialPath::Direct);
+        let (client, mut inbound) = tcp_pair().await;
+
+        let ((), _, received) = tokio::join!(
+            async {
+                let dial = async { panic!("the address was dialled") };
+                relay_direct(
+                    &mut inbound,
+                    CONTAINER_IP,
+                    3000,
+                    Some(&detour),
+                    &state,
+                    dial,
+                )
+                .await;
+                drop(inbound);
+            },
+            serve_one_tunnel(&detour.ctx.tunnel_broker, &mut agent_rx, b"tunnel"),
+            read_all(client),
+        );
+
+        assert_eq!(received, b"tunnel");
+    }
+
+    #[tokio::test]
+    async fn a_detour_whose_agent_is_gone_is_failing_and_tried_directly_again() {
+        let (detour, _) = detour_through_agent();
+        detour.ctx.container_handles.lock().await.clear();
+        detour.addrs.lock().await.insert(CONTAINER_IP.to_string());
+        let state = DialFailureState::new(DialPath::Direct);
+        state.delivered(DialPath::Tunnel);
+        let (_client, mut inbound) = tcp_pair().await;
+
+        let dial = std::future::pending();
+        relay_direct(
+            &mut inbound,
+            CONTAINER_IP,
+            3000,
+            Some(&detour),
+            &state,
+            dial,
+        )
+        .await;
+
+        assert_eq!(state.health(), ForwardHealth::Failing);
+        assert!(!state.is_detoured(), "nothing is carrying this forward");
+        assert!(detour.addrs.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_not_sent_to_the_agent() {
+        let (detour, mut agent_rx) = detour_through_agent();
+        let state = DialFailureState::new(DialPath::Direct);
+        let (_client, mut inbound) = tcp_pair().await;
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let dial = std::future::ready(Err(refused));
+        relay_direct(
+            &mut inbound,
+            CONTAINER_IP,
+            3000,
+            Some(&detour),
+            &state,
+            dial,
+        )
+        .await;
+
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "the address answered, so only the service is missing"
+        );
+        assert!(!state.is_detoured());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_request_the_agent_never_takes_times_out() {
+        let (detour, _agent_rx) = detour_through_agent();
+        let handles = detour.ctx.container_handles.lock().await;
+        let agent_tx = handles["c1"].agent_tx.clone().unwrap();
+        drop(handles);
+        while agent_tx.try_send(DaemonMessage::Ack { id: None }).is_ok() {}
+
+        let opened = tokio::time::timeout(
+            TUNNEL_TIMEOUT * 2,
+            open_tunnel("c1", 3000, None, &detour.ctx),
+        )
+        .await
+        .expect("a full queue must not outlast the tunnel deadline");
+
+        assert_eq!(opened.err().unwrap().kind(), io::ErrorKind::TimedOut);
     }
 
     // -- report_dial_failure --
@@ -654,7 +991,7 @@ mod tests {
         report_dial_failure(&state, DialPath::Direct, "192.168.97.3", 37479, &err);
         assert_eq!(state.health(), ForwardHealth::Failing);
 
-        state.clear();
+        state.delivered(DialPath::Direct);
         assert_eq!(state.health(), ForwardHealth::Delivering);
     }
 
@@ -697,7 +1034,7 @@ mod tests {
 
         // Establishing the tunnel proves only that the tunnel carried the
         // connection; the agent dials the service itself and says nothing.
-        state.clear();
+        state.delivered(DialPath::Tunnel);
         assert_eq!(state.health(), ForwardHealth::Unknown);
 
         let err = io::Error::from(io::ErrorKind::NotConnected);
@@ -753,7 +1090,7 @@ mod tests {
         let err = io::Error::from(io::ErrorKind::HostUnreachable);
 
         report_dial_failure(&state, DialPath::Direct, "192.168.97.3", 37479, &err);
-        state.clear();
+        state.delivered(DialPath::Direct);
 
         assert!(!state.reported.load(Ordering::Relaxed));
         assert!(!state.diagnosed.load(Ordering::Relaxed));
@@ -815,6 +1152,7 @@ mod tests {
             target: ProxyStartTarget::DirectIp {
                 ip: "127.0.0.1".into(),
                 port: 1,
+                container_name: None,
             },
             result_tx: Some(result_tx),
         })

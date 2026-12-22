@@ -831,6 +831,7 @@ async fn handle_port_open(
                 ProxyStartTarget::DirectIp {
                     ip: ip.to_string(),
                     port: target_port,
+                    container_name: ctx.container_name.map(str::to_string),
                 }
             } else {
                 warn!("No container IP for direct proxy, skipping port {port}");
@@ -5044,7 +5045,7 @@ branch refs/heads/feat-b
                     assert_eq!(host_port, 3000);
                     assert!(matches!(
                         target,
-                        ProxyStartTarget::DirectIp { ref ip, port: 3000 } if ip == "172.20.0.9"
+                        ProxyStartTarget::DirectIp { ref ip, port: 3000, .. } if ip == "172.20.0.9"
                     ));
                     result_tx
                         .expect("proxy start should request bind result")

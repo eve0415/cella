@@ -50,6 +50,7 @@ Three crates implement this system:
 The runtime decides which mode is *available*, not whether this process can use it: a host may route container addresses and still deny the daemon that route, in which case every direct forward binds, accepts and drops.
 Registration therefore probes the container's own address wherever the runtime offers direct addressing, and records `Direct` or `Tunnel` on the container; every forward for it reads that record rather than rederiving the rule.
 Only an explicit refusal — host or network unreachable, or permission denied — moves a container onto the tunnel, because the probe dials a port the workspace does not use and silence there is indistinguishable from a filter.
+A direct forward settles that question with real traffic: a dial that is refused a route, or that goes unanswered for 2 seconds, sends that same connection through the agent tunnel, and later connections to the address skip the dial for as long as the tunnel carries them.
 Verdicts are memoized per /24 for the daemon's lifetime, since a denial is scoped to the process and the interface rather than to one address.
 Every cella container normally sits on one shared bridge network, so in practice the first verdict answers for all of them: re-registering a container re-reads that verdict, and only an address in another /24 — or a restarted daemon — probes again.
 `cella doctor` reports a container moved onto the tunnel this way as a warning: its forwards work, but they now depend on the agent being connected, and the host is not delivering the route its runtime advertises.
@@ -236,7 +237,7 @@ On OrbStack, containers are directly reachable by IP. The daemon detects OrbStac
 
 **Native domains.** OrbStack provides `.local` domain resolution for the default web port. cella sets Docker labels `dev.orbstack.domains` and `dev.orbstack.http-port` so that `{branch}.{project}.local` resolves to the container's default port via OrbStack's built-in DNS.
 
-**Port proxies.** On OrbStack the daemon uses `DirectIp` mode, so host-port TCP proxy listeners connect directly to the container IP rather than through an agent tunnel. The hostname HTTP proxy is not started on OrbStack; hostname routing relies on OrbStack's native `.local` DNS resolution.
+**Port proxies.** On OrbStack the daemon uses `DirectIp` mode, so host-port TCP proxy listeners connect directly to the container IP and use the agent tunnel only when that address cannot be reached. The hostname HTTP proxy is not started on OrbStack; hostname routing relies on OrbStack's native `.local` DNS resolution.
 
 **Fallback.** Additional forwarded ports beyond the default web port are accessible via the hostname proxy's `.localhost` URLs and `localhost:<host_port>` URLs as shown by `cella ports`.
 
