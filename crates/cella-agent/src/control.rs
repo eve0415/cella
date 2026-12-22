@@ -7,6 +7,12 @@ use cella_protocol::{AgentHello, AgentMessage, DaemonHello, DaemonMessage, PROTO
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+/// How long the daemon may take to answer a hello or a port report.
+///
+/// The daemon runs a container inspect before it answers a hello, which is slow
+/// on a loaded host, so this only has to be shorter than waiting forever.
+pub const DAEMON_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Client for sending messages to the host daemon via TCP.
 pub struct ControlClient {
     writer: tokio::io::WriteHalf<TcpStream>,
@@ -25,8 +31,23 @@ impl ControlClient {
     ///
     /// # Errors
     ///
-    /// Returns error if connection or handshake fails.
+    /// Returns error if connection or handshake fails, or if the daemon does
+    /// not complete it within [`DAEMON_REPLY_TIMEOUT`].
     pub async fn connect(
+        addr: &str,
+        container_name: &str,
+        auth_token: &str,
+        transient: bool,
+    ) -> Result<(Self, DaemonHello), CellaPortError> {
+        with_timeout(
+            "daemon handshake",
+            DAEMON_REPLY_TIMEOUT,
+            Self::handshake(addr, container_name, auth_token, transient),
+        )
+        .await
+    }
+
+    async fn handshake(
         addr: &str,
         container_name: &str,
         auth_token: &str,
@@ -119,6 +140,16 @@ impl ControlClient {
         self.reader_handle = Some(tokio::spawn(async move {
             run_reader_loop(reader, tx, tunnel_config, claude_apply_tx).await;
         }));
+    }
+
+    /// Whether the daemon closed the connection behind a started reader.
+    ///
+    /// The reader sees the end of the stream at once, while a `send` still
+    /// succeeds into the socket buffer.
+    pub fn is_closed(&self) -> bool {
+        self.reader_handle
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
     }
 
     /// Send a message to the daemon (newline-delimited JSON).
@@ -334,6 +365,22 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("failed to connect"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connect_gives_up_on_a_daemon_that_never_answers() {
+        // Accepted by the kernel's backlog, and never read from.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let result = tokio::time::timeout(
+            DAEMON_REPLY_TIMEOUT * 2,
+            ControlClient::connect(&addr, "test-container", "token", false),
+        )
+        .await
+        .expect("connect must give up by itself so that its caller can retry");
+
+        assert!(result.is_err());
     }
 
     #[tokio::test]

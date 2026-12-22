@@ -38,6 +38,7 @@ uuid.workspace = true
 tokio-stream.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 divan.workspace = true
 tempfile.workspace = true
 

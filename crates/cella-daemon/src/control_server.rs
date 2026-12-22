@@ -664,6 +664,14 @@ async fn handle_agent_connection_after_hello(
     mut writer: tokio::io::WriteHalf<tokio::net::TcpStream>,
     ctx: &ControlContext,
 ) -> Result<(), CellaDaemonError> {
+    // Taken before the handshake, which inspects the container and can outlast
+    // the agent's patience: a connection the agent has already replaced must not
+    // become the current one by finishing late.
+    let my_generation = if agent_hello.transient {
+        0
+    } else {
+        AGENT_TX_GENERATION.fetch_add(1, Ordering::Relaxed) + 1
+    };
     let Some(hs) = validate_agent_hello(agent_hello, &mut writer, ctx).await? else {
         return Ok(());
     };
@@ -673,19 +681,16 @@ async fn handle_agent_connection_after_hello(
 
     let (daemon_tx, mut daemon_rx) = tokio::sync::mpsc::channel::<DaemonMessage>(32);
 
-    let my_generation = if hs.transient {
-        0
-    } else {
-        let generation = AGENT_TX_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if !hs.transient {
         let mut handles = ctx.container_handles.lock().await;
-        if let Some(handle) = handles.get_mut(&hs.container_name) {
+        if let Some(handle) = handles.get_mut(&hs.container_name)
+            && handle.agent_tx_generation < my_generation
+        {
             handle.agent_tx = Some(daemon_tx.clone());
-            handle.agent_tx_generation = generation;
+            handle.agent_tx_generation = my_generation;
             handle.claude_config_sync = hs.claude_config_sync;
         }
-        drop(handles);
-        generation
-    };
+    }
 
     // The agent re-announces its current `~/.claude.json` on (re)connect (before
     // its reader starts), so the daemon merges its state and pushes back whatever
@@ -5220,6 +5225,28 @@ branch refs/heads/feat-b
 
         drop(stream);
         wait_for_agent_tx(&srv.handles, false).await;
+        let _ = srv.shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn a_handshake_that_finishes_late_does_not_replace_a_newer_agent() {
+        use tokio::io::AsyncWriteExt;
+        let (newer_tx, _newer_rx) = tokio::sync::mpsc::channel::<DaemonMessage>(8);
+        let srv = start_ownership_test_server(Some(newer_tx), u64::MAX).await;
+
+        let mut stream = agent_handshake(srv.addr, false).await;
+        // Answered only once the connection is past taking ownership.
+        let msg = AgentMessage::ClipboardPaste { mime_type: None };
+        let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+        stream.write_all(line.as_bytes()).await.unwrap();
+        BufReader::new(&mut stream)
+            .read_line(&mut String::new())
+            .await
+            .unwrap();
+
+        let (has_tx, generation) = get_handle_state(&*srv.handles.lock().await);
+        assert!(has_tx);
+        assert_eq!(generation, u64::MAX, "tunnels must stay with the newer one");
         let _ = srv.shutdown_tx.send(true);
     }
 
