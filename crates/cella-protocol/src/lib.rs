@@ -439,8 +439,8 @@ pub enum ContainerProbeResult {
     /// The container's network stack could not be reached.
     Unreachable { error: String },
     /// The runtime routes container addresses on this host, but this daemon
-    /// could not use that path when the container registered, so its forwards
-    /// were put on the agent's tunnel instead. They work; the host is not
+    /// could not use that path, at registration or on a later connection, so
+    /// its forwards were put on the agent's tunnel instead. They work; the host is not
     /// delivering what the runtime advertises. Carries what the probe saw.
     SwitchedToTunnel { observed: String },
     /// This daemon does not reach the container by IP, so there is nothing to
